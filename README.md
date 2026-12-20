@@ -33,7 +33,7 @@ Download the installer for your system from the [latest release](https://github.
 
 `SHA256SUMS.txt` in each release lists the checksums.
 
-The installers are not code-signed yet. On macOS, right-click the app and choose Open the first time, or allow it under System Settings > Privacy & Security. On Windows, SmartScreen will ask you to confirm.
+The installers are not code-signed yet. On macOS the first launch is blocked with "Apple could not verify…". Click Done, open System Settings > Privacy & Security, scroll to Security and click Open Anyway next to Super SNMP. Alternatively run `xattr -dr com.apple.quarantine "/Applications/Super SNMP.app"` once in Terminal. On Windows, SmartScreen will ask you to confirm.
 
 ## Build from source
 
