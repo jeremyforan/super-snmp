@@ -134,10 +134,21 @@ jobs:
       - name: Collect the installers
         run: |
           mkdir upload
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           shopt -s nullglob
           for f in dist/*.dmg dist/*.exe dist/*.msi dist/*.deb dist/*.AppImage; do
             name=$(basename "$f")
-            cp "$f" "upload/${name// /-}"
+            name=${name// /-}
+            # Say plainly which system each file is for.
+            case "$name" in
+              *_aarch64.dmg) name="Super-SNMP_${version}_macOS-Apple-Silicon.dmg" ;;
+              *_x64.dmg) name="Super-SNMP_${version}_macOS-Intel.dmg" ;;
+              *-setup.exe) name="Super-SNMP_${version}_Windows-x64-setup.exe" ;;
+              *.msi) name="Super-SNMP_${version}_Windows-x64.msi" ;;
+              *.deb) name="Super-SNMP_${version}_Linux-amd64.deb" ;;
+              *.AppImage) name="Super-SNMP_${version}_Linux-x86_64.AppImage" ;;
+            esac
+            cp "$f" "upload/$name"
           done
           ls -l upload
           [ -n "$(ls upload)" ] || { echo "::error::Nothing was packaged"; exit 1; }

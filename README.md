@@ -26,10 +26,12 @@ Download the installer for your system from the [latest release](https://github.
 
 | System | File |
 |---|---|
-| macOS, Apple silicon | `Super-SNMP_<version>_aarch64.dmg` |
-| macOS, Intel | `Super-SNMP_<version>_x64.dmg` |
-| Windows | the `-setup.exe` installer, or the `.msi` |
-| Linux | the `.deb`, or the `.AppImage` |
+| Mac with Apple silicon (M1 or later) | `Super-SNMP_<version>_macOS-Apple-Silicon.dmg` |
+| Mac with an Intel processor | `Super-SNMP_<version>_macOS-Intel.dmg` |
+| Windows | `Super-SNMP_<version>_Windows-x64-setup.exe`, or the `.msi` |
+| Linux | `Super-SNMP_<version>_Linux-amd64.deb`, or the `.AppImage` |
+
+Not sure which Mac you have? Apple menu > About This Mac: "Chip: Apple M…" means Apple silicon.
 
 `SHA256SUMS.txt` in each release lists the checksums.
 
