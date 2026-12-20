@@ -10,6 +10,10 @@
 //! `op=get|next|bulk|walk|table|set`, `run`, `search=<text>`,
 //! `catalog=<text>`, `install` (the catalog's suggested MIBs), `ping` (every host), `select=<object name>`, `host=<index>`, `edit` (open the
 //! first host, device type and profile editors).
+//! More steps: `tab=monitor|traps|options`, `watch=<instance>` (monitor it), `listen=<port>` (start the
+//! trap receiver), `trap=<n>` (select the nth newest), `discover=<range>` (scan), `add_found`, `export=<csv path>`.
+//! `SUPER_SNMP_THEN` holds a second script that runs half-way to the screenshot, for steps that need the
+//! results of the first.
 //! The window closes once the image is written.
 
 use std::time::{Duration, Instant};
@@ -22,6 +26,7 @@ use crate::{App, Tab};
 pub struct Shot {
     path: String,
     script: Option<String>,
+    then: Option<String>,
     delay: Duration,
     applied_at: Option<Instant>,
     requested: bool,
@@ -33,6 +38,7 @@ impl Shot {
         Some(Shot {
             path,
             script: Some(std::env::var("SUPER_SNMP_SCRIPT").unwrap_or_default()),
+            then: std::env::var("SUPER_SNMP_THEN").ok().filter(|s| !s.is_empty()),
             delay: Duration::from_millis(std::env::var("SUPER_SNMP_SHOT_AFTER").ok().and_then(|v| v.parse().ok()).unwrap_or(1500)),
             applied_at: None,
             requested: false,
@@ -41,85 +47,121 @@ impl Shot {
 }
 
 impl App {
+    fn devshot_steps(&mut self, script: &str) {
+        for step in script.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            let (key, value) = step.split_once('=').unwrap_or((step, ""));
+            match key {
+                "tab" => {
+                    self.tab = match value {
+                        "library" => Tab::Library,
+                        "hosts" => Tab::Hosts,
+                        "options" => Tab::Options,
+                        "monitor" => Tab::Monitor,
+                        "traps" => Tab::Traps,
+                        _ => Tab::Query,
+                    }
+                }
+                "oid" => self.oid_input = value.to_string(),
+                "op" => {
+                    self.op = match value {
+                        "get" => Op::Get,
+                        "next" => Op::GetNext,
+                        "bulk" => Op::GetBulk,
+                        "table" => Op::Table,
+                        "set" => Op::Set,
+                        _ => Op::Walk,
+                    }
+                }
+                "run" => self.run(),
+                "search" => {
+                    self.search = value.to_string();
+                    self.refresh_search();
+                }
+                "catalog" => {
+                    self.catalog_query = value.to_string();
+                    self.run_catalog_search();
+                }
+                "install" => {
+                    let wanted: Vec<usize> =
+                        self.catalog_results.hits.iter().filter(|h| h.reason.starts_with("Used by")).map(|h| h.mib).collect();
+                    self.installing = Some("…".into());
+                    self.workers.send(crate::worker::Cmd::Install(wanted));
+                }
+                "import" => self.workers.pick_and_import(),
+                // Writes the current results as CSV without a dialog.
+                "export" => {
+                    if let Err(e) = std::fs::write(value, self.results_csv()) {
+                        eprintln!("devshot: cannot write {value}: {e}");
+                    }
+                }
+                "watch" => match self.view.parse_oid(value) {
+                    Ok(oid) => self.add_watch(oid),
+                    Err(e) => eprintln!("devshot: {e}"),
+                },
+                "listen" => {
+                    if let Ok(port) = value.parse() {
+                        self.config.settings.trap_port = port;
+                    }
+                    self.start_traps();
+                }
+                "trap" => self.select_trap(value.parse().unwrap_or(0)),
+                "discover" => {
+                    self.tab = Tab::Hosts;
+                    self.hosts_ui.sel = Some(crate::hosts::Sel::Discover);
+                    self.set_scan_range(value);
+                    self.start_scan();
+                }
+                "add_found" => self.add_all_found(),
+                "delete_host" => self.delete_first_host(),
+                "jump" => {
+                    if let Ok(oid) = value.parse() {
+                        self.jump_to(oid);
+                    }
+                }
+                "mib_off" => {
+                    self.config.set_mib_enabled(value, false);
+                }
+                "ping" => {
+                    for id in self.config.hosts.iter().map(|h| h.id).collect::<Vec<_>>() {
+                        self.ping_host(id);
+                    }
+                }
+                "select" => {
+                    if let Ok(oid) = self.view.parse_oid(value) {
+                        for len in 1..oid.len() {
+                            self.expanded.insert(super_snmp_core::Oid(oid.arcs()[..len].to_vec()));
+                        }
+                        self.tree_dirty = true;
+                        self.selected = Some(oid);
+                    }
+                }
+                "host" => self.host = value.parse::<usize>().ok().and_then(|i| self.config.hosts.get(i)).map(|h| h.id),
+                "edit" => {
+                    use crate::hosts::Sel;
+                    self.hosts_ui.sel = match value {
+                        "type" => self.config.device_types.first().map(|d| Sel::Type(d.id)),
+                        "profile" => self.config.profiles.first().map(|p| Sel::Profile(p.id)),
+                        "none" => None,
+                        _ => self.config.hosts.first().map(|h| Sel::Host(h.id)),
+                    };
+                }
+                other => eprintln!("devshot: unknown step '{other}'"),
+            }
+        }
+    }
+
     pub fn devshot(&mut self, ctx: &egui::Context) {
         let Some(mut shot) = self.shot.take() else { return };
         ctx.request_repaint_after(Duration::from_millis(50));
         if shot.script.is_some() && !self.view_pending() {
-            for step in shot.script.take().unwrap().split(';').map(str::trim).filter(|s| !s.is_empty()) {
-                let (key, value) = step.split_once('=').unwrap_or((step, ""));
-                match key {
-                    "tab" => {
-                        self.tab = match value {
-                            "library" => Tab::Library,
-                            "hosts" => Tab::Hosts,
-                            "options" => Tab::Options,
-                            _ => Tab::Query,
-                        }
-                    }
-                    "oid" => self.oid_input = value.to_string(),
-                    "op" => {
-                        self.op = match value {
-                            "get" => Op::Get,
-                            "next" => Op::GetNext,
-                            "bulk" => Op::GetBulk,
-                            "table" => Op::Table,
-                            "set" => Op::Set,
-                            _ => Op::Walk,
-                        }
-                    }
-                    "run" => self.run(),
-                    "search" => {
-                        self.search = value.to_string();
-                        self.refresh_search();
-                    }
-                    "catalog" => {
-                        self.catalog_query = value.to_string();
-                        self.run_catalog_search();
-                    }
-                    "install" => {
-                        let wanted: Vec<usize> =
-                            self.catalog_results.hits.iter().filter(|h| h.reason.starts_with("Used by")).map(|h| h.mib).collect();
-                        self.installing = Some("…".into());
-                        self.workers.send(crate::worker::Cmd::Install(wanted));
-                    }
-                    "import" => self.workers.pick_and_import(),
-                    "delete_host" => self.delete_first_host(),
-                    "jump" => {
-                        if let Ok(oid) = value.parse() {
-                            self.jump_to(oid);
-                        }
-                    }
-                    "mib_off" => {
-                        self.config.set_mib_enabled(value, false);
-                    }
-                    "ping" => {
-                        for id in self.config.hosts.iter().map(|h| h.id).collect::<Vec<_>>() {
-                            self.ping_host(id);
-                        }
-                    }
-                    "select" => {
-                        if let Ok(oid) = self.view.parse_oid(value) {
-                            for len in 1..oid.len() {
-                                self.expanded.insert(super_snmp_core::Oid(oid.arcs()[..len].to_vec()));
-                            }
-                            self.tree_dirty = true;
-                            self.selected = Some(oid);
-                        }
-                    }
-                    "host" => self.host = value.parse::<usize>().ok().and_then(|i| self.config.hosts.get(i)).map(|h| h.id),
-                    "edit" => {
-                        use crate::hosts::Sel;
-                        self.hosts_ui.sel = match value {
-                            "type" => self.config.device_types.first().map(|d| Sel::Type(d.id)),
-                            "profile" => self.config.profiles.first().map(|p| Sel::Profile(p.id)),
-                            "none" => None,
-                            _ => self.config.hosts.first().map(|h| Sel::Host(h.id)),
-                        };
-                    }
-                    other => eprintln!("devshot: unknown step '{other}'"),
-                }
-            }
+            let script = shot.script.take().unwrap();
+            self.devshot_steps(&script);
             shot.applied_at = Some(Instant::now());
+        }
+        // A second script, run half-way to the screenshot: for steps that need the first ones' results.
+        if shot.then.is_some() && shot.applied_at.is_some_and(|t| t.elapsed() >= shot.delay / 2) {
+            let script = shot.then.take().unwrap();
+            self.devshot_steps(&script);
         }
         if !shot.requested && shot.applied_at.is_some_and(|t| t.elapsed() >= shot.delay) {
             let (path, ctx2) = (shot.path.clone(), ctx.clone());

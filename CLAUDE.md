@@ -27,6 +27,8 @@ Less obvious ones:
   SUPER_SNMP_HOME=/tmp/ss SUPER_SNMP_SHOT=/tmp/out.png \
   SUPER_SNMP_SCRIPT='tab=library;catalog=Cisco 3850' SUPER_SNMP_SHOT_AFTER=500 cargo run
   ```
+  `SUPER_SNMP_THEN='<more steps>'` runs a second script half-way to the screenshot, for steps that need the first ones' results (`add_found` after `discover=<range>`, `trap=<n>` after `listen=<port>`). The step list is at the top of `devshot.rs`.
+- **Trap receiver check** against real senders: `cargo run -p super-snmp-core --example trapd -- 11162`, then `snmptrap`/`snmpinform` at that port.
 - **Live interoperability tests** are `#[ignore]`d. Start a net-snmp `snmpd` on localhost with the users listed at the top of `crates/core/tests/live_agent.rs`, then:
   `SSNMP_LIVE_PORT=16161 cargo test -p super-snmp-core --test live_agent -- --ignored`
 - **Parser health check** over a directory tree of MIBs (parse issues, unresolved objects, timings, optional search):
@@ -42,7 +44,7 @@ Less obvious ones:
 | Dependencies | "No external dependencies" means no runtime installs: no net-snmp, libsmi, OpenSSL or Python on the user's machine. Rust crates are fine. Prefer pure-Rust crates; TLS uses rustls with `ring` (not aws-lc) so contributors do not need cmake or NASM. |
 | SNMP and MIB code | Written in this repo, not taken from crates: BER, PDUs, USM, the SMI parser. Only hashes and block ciphers come from RustCrypto crates. |
 | Credentials | Plain TOML config file, created with mode 0600. No keychain, no master password. Keep secrets out of logs, error text and exports. |
-| First-version scope | GET, GETNEXT, GETBULK, WALK, SET over v1/v2c/v3, the table view, and host ping. Not built: trap/inform receiver, polling and graphs, a CLI. |
+| Scope | GET, GETNEXT, GETBULK, WALK, SET over v1/v2c/v3, the table view, host ping, CSV export, polling with live graphs (Monitor tab), a trap/inform receiver (Traps tab) and device discovery. Not built: a CLI, alerting, stored history. |
 
 Open questions the user has not confirmed yet:
 
@@ -69,17 +71,22 @@ Three crates:
 - `catalog`: the bundled index (`assets/catalog.json`, compiled in with `include_str!`) and `install`, which follows IMPORTS transitively. `fetch` is injected, so install logic is tested offline.
 - `store`: `Config` (profiles, device types, hosts, turned-off MIBs, UI preferences) and `Paths`. `Config::target(host)` resolves host → device type → profile.
 - `table`: turns a table walk into a grid, with or without MIB knowledge.
+- `export`: CSV text (RFC 4180, with spreadsheet formula injection defused). Every "Export CSV…" goes through it.
+- `poll`: numeric readings and counter rates (32-bit wrap handled) and `get_many`, which reads many OIDs in few requests.
+- `trap`: `Receiver::handle` is pure (bytes in, `Outcome` plus optional reply out) so it is tested without sockets; `Listener` wraps it in a UDP socket. For v3 traps the sender's engine is authoritative, for informs ours is: discovery is answered with a Report, and the acknowledgement must echo the inform's context and security level (net-snmp rejects it otherwise). The USM time window is not enforced. v1/v2c communities are neither checked nor shown.
+- `discover`: `parse_ranges` and `scan`, a thread pool that probes each address with each profile. `Catalog::identify` names a device from sysObjectID and sysDescr and prefers no answer to a wrong one, because dozens of products report net-snmp's generic OID.
 - `ping`: host availability as two independent checks, an ICMP echo and an SNMP GET of sysUpTime with the host's credentials. ICMP shells out to the OS `ping` command on purpose: raw ICMP sockets need administrator rights on Windows and some Linux setups. The host string is validated so it can never be read as a `ping` option.
 
 ### App
 
-egui is immediate mode, so **nothing slow may run in `App::ui`**. `worker.rs` owns three kinds of threads that report through one `Event` channel and call `request_repaint`:
+egui is immediate mode, so **nothing slow may run in `App::ui`**. `worker.rs` owns these kinds of threads that report through one `Event` channel and call `request_repaint`:
 
 - the library thread owns the `Library` and serialises installs, imports, removals and view builds;
 - the search thread answers only the newest query;
-- each SNMP operation gets its own thread and streams rows back in batches.
+- each SNMP operation gets its own thread and streams rows back in batches;
+- polling runs one thread per watched host, the trap listener and a discovery scan one thread each. Each is stopped through a cancel flag and tagged with a session number so late events from a stopped one are dropped.
 
-`main.rs` holds `App` state, drains events in `pump_events`, and `ensure_view` requests a new view when the selected host's active MIBs or the library change (identified by a hash key, so stale views are dropped). Tabs live in `query.rs`, `library.rs` and `hosts.rs` as `impl App` blocks. UI state that must survive a view rebuild is keyed by `Oid`, not `NodeId`, because node ids are only valid within one view.
+`main.rs` holds `App` state, drains events in `pump_events`, and `ensure_view` requests a new view when the selected host's active MIBs or the library change (identified by a hash key, so stale views are dropped). Tabs live in `query.rs`, `monitor.rs`, `traps.rs`, `library.rs`, `hosts.rs` (with `discovery.rs` as one of its panes) and `options.rs` as `impl App` blocks. UI state that must survive a view rebuild is keyed by `Oid`, not `NodeId`, because node ids are only valid within one view.
 
 Long lists (tree, search hits, results, catalog) are virtualised with `show_rows` or `TableBuilder::rows` and mostly painted by hand; keep it that way, since a full library is around a million objects.
 

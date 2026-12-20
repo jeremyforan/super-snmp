@@ -10,7 +10,7 @@ use egui_extras::{Column, TableBuilder};
 use super_snmp_core::mib::view::SetType;
 use super_snmp_core::mib::{NodeId, NodeKind};
 use super_snmp_core::search::MatchedOn;
-use super_snmp_core::{Oid, VarBind, table};
+use super_snmp_core::{Oid, VarBind, export, table};
 
 use crate::catalog_essentials;
 use crate::theme::{self, dim, section};
@@ -24,6 +24,7 @@ enum RowAction {
     Select(usize),
     Copy(String),
     Run(Op, Oid),
+    Monitor(Oid),
 }
 
 impl App {
@@ -553,27 +554,62 @@ impl App {
                         self.copied = None;
                     }
                 }
-                if !self.results.is_empty() && ui.small_button("Copy all").on_hover_text("Copy the results as tab-separated text").clicked()
-                {
-                    let text = match &self.table {
-                        Some((data, cells)) => {
-                            let mut out =
-                                format!("Index\t{}\n", data.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join("\t"));
-                            for (row, cells) in data.rows.iter().zip(cells) {
-                                out.push_str(&format!("{}\t{}\n", row.index, cells.join("\t")));
-                            }
-                            out
+                if !self.results.is_empty() && self.running.is_none() {
+                    if ui.small_button("Export CSV…").on_hover_text("Save the results as a CSV file for a spreadsheet").clicked() {
+                        let name =
+                            format!("{}.csv", self.oid_input.trim().replace(|c: char| !c.is_alphanumeric() && c != '-' && c != '.', "_"));
+                        self.workers.save_text(if name.len() > 4 { name } else { "results.csv".into() }, self.results_csv());
+                    }
+                    if ui
+                        .small_button("Copy all")
+                        .on_hover_text("Copy the results as tab-separated text, ready to paste into a spreadsheet")
+                        .clicked()
+                    {
+                        let (headers, rows) = self.results_grid();
+                        let mut text = headers.join("\t") + "\n";
+                        for row in rows {
+                            text.push_str(&row.iter().map(|c| c.replace(['\t', '\n'], " ")).collect::<Vec<_>>().join("\t"));
+                            text.push('\n');
                         }
-                        None => self
-                            .results
-                            .iter()
-                            .map(|r| format!("{}\t{}\t{}\t{}\n", r.name, r.vb.oid, r.vb.value.type_name(), r.value.replace('\n', " ")))
-                            .collect(),
-                    };
-                    ui.ctx().copy_text(text);
+                        ui.ctx().copy_text(text);
+                    }
                 }
             });
         });
+    }
+
+    /// The results as headers and rows of text: the table when one is shown,
+    /// otherwise one row per result.
+    fn results_grid(&self) -> (Vec<String>, Vec<Vec<String>>) {
+        match &self.table {
+            Some((data, cells)) => {
+                let mut headers = vec!["Index".to_string()];
+                headers.extend(data.columns.iter().map(|c| c.name.clone()));
+                let rows = data
+                    .rows
+                    .iter()
+                    .zip(cells)
+                    .map(|(row, cells)| {
+                        let mut out = vec![row.index.clone()];
+                        out.extend(cells.iter().cloned());
+                        out
+                    })
+                    .collect();
+                (headers, rows)
+            }
+            None => (
+                ["Object", "OID", "Type", "Value"].map(String::from).to_vec(),
+                self.results
+                    .iter()
+                    .map(|r| vec![r.name.clone(), r.vb.oid.to_string(), r.vb.value.type_name().to_string(), r.value.clone()])
+                    .collect(),
+            ),
+        }
+    }
+
+    pub fn results_csv(&self) -> String {
+        let (headers, rows) = self.results_grid();
+        export::csv(&headers.iter().map(String::as_str).collect::<Vec<_>>(), rows)
     }
 
     fn empty_state(&mut self, ui: &mut egui::Ui) {
@@ -673,7 +709,16 @@ impl App {
                             action = Some(RowAction::Copy(format!("{} = {}", r.name, r.value)));
                             ui.close();
                         }
+                        if ui.button("Copy row").on_hover_text("Name, OID, type and value, tab-separated").clicked() {
+                            let value = r.value.replace(['\t', '\n'], " ");
+                            action = Some(RowAction::Copy(format!("{}\t{}\t{}\t{value}", r.name, r.vb.oid, r.vb.value.type_name())));
+                            ui.close();
+                        }
                         ui.separator();
+                        if ui.button("Monitor this value").on_hover_text("Poll it and graph it on the Monitor tab").clicked() {
+                            action = Some(RowAction::Monitor(r.vb.oid.clone()));
+                            ui.close();
+                        }
                         if ui.button("Get this instance").clicked() {
                             action = Some(RowAction::Run(Op::Get, r.vb.oid.clone()));
                             ui.close();
@@ -693,6 +738,7 @@ impl App {
                 self.selected = Some(oid);
             }
             Some(RowAction::Copy(text)) => ui.ctx().copy_text(text),
+            Some(RowAction::Monitor(oid)) => self.add_watch(oid),
             Some(RowAction::Run(op, oid)) => {
                 self.oid_input = self.view.format_oid(&oid);
                 self.set_type = self.view.set_type_for(&oid);
@@ -714,6 +760,7 @@ impl App {
         let view = self.view.clone();
         let previewed = self.hover_oid.clone();
         let mut copy = None;
+        let mut monitor: Option<Oid> = None;
         let mut hover: Option<Oid> = None;
         let mut select: Option<(Oid, bool)> = None;
         egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
@@ -781,6 +828,21 @@ impl App {
                                         copy = Some(cell.clone());
                                         ui.close();
                                     }
+                                    if ui.button("Copy row").on_hover_text("The whole row, tab-separated").clicked() {
+                                        copy = Some(format!("{}\t{}", data.rows[i].index, cells[i].join("\t")));
+                                        ui.close();
+                                    }
+                                    if let Some(vb) = data.rows[i].cells.get(j).and_then(|c| c.as_ref()) {
+                                        ui.separator();
+                                        if ui
+                                            .button("Monitor this value")
+                                            .on_hover_text("Poll it and graph it on the Monitor tab")
+                                            .clicked()
+                                        {
+                                            monitor = Some(vb.oid.clone());
+                                            ui.close();
+                                        }
+                                    }
                                 });
                             });
                         }
@@ -791,6 +853,9 @@ impl App {
             ui.ctx().copy_text(text);
         }
         self.hover_next = hover;
+        if let Some(oid) = monitor {
+            self.add_watch(oid);
+        }
         if let Some((oid, is_header)) = select {
             // A header is an object, so it follows the copy-on-click setting; a cell is a value.
             if is_header {
@@ -824,6 +889,7 @@ impl App {
         };
         let node = view.node(id);
         let mut run: Option<Op> = None;
+        let mut monitor = false;
         let mut copy_shown = false;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.label(RichText::new(&node.name).size(18.0).strong());
@@ -884,6 +950,12 @@ impl App {
                         run = Some(op);
                     }
                 }
+                // Only a single value can be graphed: a scalar, or one instance of a column.
+                if (node.kind == NodeKind::Scalar || !suffix.is_empty())
+                    && ui.small_button("Monitor").on_hover_text("Poll this value and graph it on the Monitor tab").clicked()
+                {
+                    monitor = true;
+                }
             });
             ui.add_space(8.0);
 
@@ -928,6 +1000,10 @@ impl App {
         });
         if copy_shown {
             self.copy_oid(ui.ctx(), &oid);
+        }
+        if monitor {
+            let scalar = suffix.is_empty();
+            self.add_watch(if scalar { oid.child(0) } else { oid.clone() });
         }
         if let Some(op) = run {
             self.oid_input = view.format_oid(&oid);

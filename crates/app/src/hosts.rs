@@ -25,6 +25,8 @@ pub enum Sel {
     Host(Id),
     Type(Id),
     Profile(Id),
+    /// The device discovery pane.
+    Discover,
 }
 
 /// The settings as they were before the last deletion.
@@ -160,6 +162,7 @@ impl App {
             Some(Sel::Host(id)) => self.config.host(id).is_some(),
             Some(Sel::Type(id)) => self.config.device_type(id).is_some(),
             Some(Sel::Profile(id)) => self.config.profile(id).is_some(),
+            Some(Sel::Discover) => true,
             None => false,
         };
         if !exists {
@@ -172,7 +175,7 @@ impl App {
 
         let mut acts: Vec<Act> = Vec::new();
         // Delete removes the selected entry, unless the key is being typed into a field.
-        if let Some(sel) = self.hosts_ui.sel
+        if let Some(sel) = self.hosts_ui.sel.filter(|s| *s != Sel::Discover)
             && ui.memory(|m| m.focused().is_none())
             && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
         {
@@ -202,6 +205,10 @@ impl App {
                     Some(Sel::Host(id)) => self.host_detail(ui, id, &mut acts),
                     Some(Sel::Type(id)) => self.type_detail(ui, id, &mut acts),
                     Some(Sel::Profile(id)) => self.profile_detail(ui, id, &mut acts),
+                    Some(Sel::Discover) => {
+                        self.discovery_pane(ui);
+                        false
+                    }
                     None => {
                         self.getting_started(ui, &mut acts);
                         false
@@ -287,6 +294,7 @@ impl App {
                         self.config.remove_profile(id);
                         label
                     }
+                    Sel::Discover => return,
                 };
                 if self.hosts_ui.sel == Some(sel) {
                     self.hosts_ui.sel = None;
@@ -335,6 +343,11 @@ impl App {
             ui.label(RichText::new("Hosts").size(16.0).strong());
             ui.label(dim(self.config.hosts.len().to_string()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let on = self.hosts_ui.sel == Some(Sel::Discover);
+                let discover = egui::Button::new(RichText::new("Discover…").small()).selected(on);
+                if ui.add(discover).on_hover_text("Scan a network for SNMP devices and add them as hosts").clicked() {
+                    acts.push(Act::Select(Sel::Discover));
+                }
                 if !self.config.hosts.is_empty()
                     && ui.small_button("Ping all").on_hover_text("Check every host with an ICMP ping and an SNMP request").clicked()
                 {

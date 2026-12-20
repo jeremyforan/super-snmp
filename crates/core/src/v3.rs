@@ -212,6 +212,49 @@ const FLAG_AUTH: u8 = 0x01;
 const FLAG_PRIV: u8 = 0x02;
 const FLAG_REPORTABLE: u8 = 0x04;
 
+/// The parts of a message that can be read before any key is known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Header {
+    pub msg_id: i32,
+    pub engine_id: Vec<u8>,
+    pub boots: u32,
+    pub time: u32,
+    pub user: String,
+    pub authenticated: bool,
+    pub encrypted: bool,
+    /// The sender wants a Report if the message cannot be processed.
+    pub reportable: bool,
+}
+
+/// Reads the header of a v3 message without verifying or decrypting it, so
+/// that a receiver can pick the user and engine to check it against.
+pub fn peek(buf: &[u8]) -> Result<Header, BerError> {
+    let mut msg = Reader::new(buf).seq()?;
+    let version = msg.int()?;
+    if version != 3 {
+        return Err(BerError(format!("unexpected SNMP version {version}")));
+    }
+    let mut header = msg.seq()?;
+    let msg_id = header.int()? as i32;
+    let _max_size = header.int()?;
+    let flags = header.octets()?.first().copied().unwrap_or(0);
+    let mut usm = Reader::new(msg.octets()?).seq()?;
+    let engine_id = usm.octets()?.to_vec();
+    let boots = usm.int()? as u32;
+    let time = usm.int()? as u32;
+    let user = String::from_utf8_lossy(usm.octets()?).into_owned();
+    Ok(Header {
+        msg_id,
+        engine_id,
+        boots,
+        time,
+        user,
+        authenticated: flags & FLAG_AUTH != 0,
+        encrypted: flags & FLAG_PRIV != 0,
+        reportable: flags & FLAG_REPORTABLE != 0,
+    })
+}
+
 /// Base OID of the usmStats counters reported in Report PDUs.
 pub fn usm_stats_name(oid: &Oid) -> Option<&'static str> {
     let base = [1, 3, 6, 1, 6, 3, 15, 1, 1];
@@ -311,12 +354,32 @@ impl Usm {
     }
 
     pub fn encode(&mut self, msg_id: i32, pdu: &Pdu) -> Vec<u8> {
+        let (engine, name) = (self.engine_id.clone(), self.params.context_name.clone().into_bytes());
+        let (auth, privacy) = (self.uses_auth(), self.uses_priv());
+        self.encode_reply(msg_id, pdu, &engine, &name, auth, privacy)
+    }
+
+    /// Encodes an answer to a received message. An answer carries the context
+    /// of what it answers and is secured the same way, even when the user is
+    /// set up for more, because the sender checks both. `auth` and `privacy`
+    /// cannot ask for more than the user has.
+    pub fn encode_reply(
+        &mut self,
+        msg_id: i32,
+        pdu: &Pdu,
+        context_engine: &[u8],
+        context_name: &[u8],
+        auth: bool,
+        privacy: bool,
+    ) -> Vec<u8> {
+        let use_auth = auth && self.uses_auth();
+        let use_priv = privacy && use_auth && self.uses_priv();
         let reportable = !matches!(pdu.ptype, PduType::Response | PduType::Report | PduType::TrapV2);
         let mut flags = if reportable { FLAG_REPORTABLE } else { 0 };
         let time = self.engine_time();
-        let mut scoped = scoped_pdu(&self.engine_id, self.params.context_name.as_bytes(), pdu);
+        let mut scoped = scoped_pdu(context_engine, context_name, pdu);
         let mut priv_params = Vec::new();
-        if self.uses_priv() {
+        if use_priv {
             flags |= FLAG_PRIV;
             self.salt = self.salt.wrapping_add(1);
             let (palg, _) = self.params.privacy.clone().unwrap();
@@ -342,8 +405,8 @@ impl Usm {
             }
             scoped = ber::tlv(ber::OCTET_STRING, &scoped);
         }
-        let mac_len = match self.params.auth {
-            Some((alg, _)) => {
+        let mac_len = match self.params.auth.as_ref().map(|a| a.0).filter(|_| use_auth) {
+            Some(alg) => {
                 flags |= FLAG_AUTH;
                 alg.mac_len()
             }
@@ -360,7 +423,7 @@ impl Usm {
             &priv_params,
             &scoped,
         );
-        if let Some((alg, _)) = self.params.auth {
+        if let Some(alg) = self.params.auth.as_ref().map(|a| a.0).filter(|_| use_auth) {
             let mac = hmac(alg, &self.auth_key, &msg);
             msg[off..off + mac_len].copy_from_slice(&mac[..mac_len]);
         }
@@ -412,7 +475,7 @@ impl Usm {
             authenticated = true;
         }
 
-        let pdu = if flags & FLAG_PRIV != 0 {
+        let (context_engine_id, context_name, pdu) = if flags & FLAG_PRIV != 0 {
             let Some((palg, _)) = self.params.privacy.clone().filter(|_| authenticated) else {
                 return Err(V3Error::Security("received an encrypted message but no privacy is configured".into()));
             };
@@ -440,11 +503,11 @@ impl Usm {
                 return Err(BerError("expected scoped PDU".into()).into());
             }
             let mut r = Reader::new(content);
-            r.octets()?;
-            r.octets()?;
-            Pdu::decode(&mut r)?
+            let context_engine = r.octets()?.to_vec();
+            let context_name = r.octets()?.to_vec();
+            (context_engine, context_name, Pdu::decode(&mut r)?)
         };
-        Ok(Incoming { msg_id, pdu, authenticated, engine_id, boots, time, user })
+        Ok(Incoming { msg_id, pdu, authenticated, engine_id, boots, time, user, context_engine_id, context_name })
     }
 }
 
@@ -456,6 +519,8 @@ pub struct Incoming {
     pub boots: u32,
     pub time: u32,
     pub user: Vec<u8>,
+    pub context_engine_id: Vec<u8>,
+    pub context_name: Vec<u8>,
 }
 
 fn aes_iv(boots: u32, time: u32, salt: &[u8]) -> [u8; 16] {
@@ -473,11 +538,11 @@ fn scoped_pdu(context_engine: &[u8], context_name: &[u8], pdu: &Pdu) -> Vec<u8> 
     ber::tlv(ber::SEQUENCE, &body)
 }
 
-fn parse_scoped(data: &[u8]) -> Result<Pdu, BerError> {
+fn parse_scoped(data: &[u8]) -> Result<(Vec<u8>, Vec<u8>, Pdu), BerError> {
     let mut r = Reader::new(data).seq()?;
-    r.octets()?;
-    r.octets()?;
-    Pdu::decode(&mut r)
+    let context_engine = r.octets()?.to_vec();
+    let context_name = r.octets()?.to_vec();
+    Ok((context_engine, context_name, Pdu::decode(&mut r)?))
 }
 
 /// Assembles a v3 message and returns it with the byte offset of the

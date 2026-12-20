@@ -108,6 +108,29 @@ impl App {
                     );
                 });
 
+                group(ui, "Monitor, traps and discovery", |ui| {
+                    changed |= row(ui, true, "Polling interval", "How often the Monitor tab asks each device for its values.", |ui| {
+                        ui.add(egui::DragValue::new(&mut s.poll_interval_s).range(1..=3600).suffix(" s")).changed()
+                    });
+                    changed |= row(
+                        ui,
+                        false,
+                        "Trap port",
+                        "The UDP port the Traps tab listens on. 162 is the standard; some systems reserve ports below 1024 for administrators. Takes effect the next time listening starts.",
+                        |ui| ui.add(egui::DragValue::new(&mut s.trap_port).range(1..=65535)).changed(),
+                    );
+                    changed |= row(ui, false, "Listen for traps at startup", "Start the trap receiver whenever Super SNMP opens.", |ui| {
+                        ui.checkbox(&mut s.trap_listen, "").changed()
+                    });
+                    changed |= row(
+                        ui,
+                        false,
+                        "Discovery timeout",
+                        "How long a network scan waits for each address to answer, per connection profile tried.",
+                        |ui| ui.add(egui::DragValue::new(&mut s.discovery_timeout_ms).range(200..=10000).speed(50).suffix(" ms")).changed(),
+                    );
+                });
+
                 let prefs = &mut self.config.ui;
                 let mut roots_changed = false;
                 group(ui, "Interface", |ui| {

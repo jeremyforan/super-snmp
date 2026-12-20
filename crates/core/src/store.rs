@@ -129,6 +129,44 @@ impl Host {
     }
 }
 
+/// How a monitored value is drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WatchMode {
+    /// A rate for counters (bits per second for octet counters), the value itself otherwise.
+    #[default]
+    Auto,
+    Value,
+    /// Change per second.
+    Rate,
+    /// Change per second times eight, for octet counters.
+    Bits,
+}
+
+impl WatchMode {
+    pub const ALL: [WatchMode; 4] = [WatchMode::Auto, WatchMode::Value, WatchMode::Rate, WatchMode::Bits];
+    pub fn label(self) -> &'static str {
+        match self {
+            WatchMode::Auto => "Automatic",
+            WatchMode::Value => "Value",
+            WatchMode::Rate => "Rate per second",
+            WatchMode::Bits => "Bits per second",
+        }
+    }
+}
+
+/// One object instance on one host, polled on the Monitor tab.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Watch {
+    pub id: Id,
+    pub host_id: Id,
+    /// Numeric OID of the instance.
+    pub oid: String,
+    /// Name shown, as it was when the watch was added.
+    pub label: String,
+    pub mode: WatchMode,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -138,6 +176,8 @@ pub struct Config {
     /// Installed MIBs the user has turned off. They stay installed but their
     /// objects are left out of the tree and of search.
     pub disabled_mibs: Vec<String>,
+    /// Values polled on the Monitor tab.
+    pub watches: Vec<Watch>,
     pub ui: UiPrefs,
     pub settings: Settings,
     next_id: Id,
@@ -157,6 +197,14 @@ pub struct Settings {
     pub max_results: u32,
     /// How long the availability check waits for each of its two answers.
     pub ping_timeout_ms: u64,
+    /// Seconds between two polls on the Monitor tab.
+    pub poll_interval_s: u32,
+    /// UDP port the trap receiver listens on.
+    pub trap_port: u16,
+    /// Start listening for traps when the program starts.
+    pub trap_listen: bool,
+    /// How long a discovery scan waits for each address to answer.
+    pub discovery_timeout_ms: u64,
 }
 
 impl Default for Settings {
@@ -168,6 +216,10 @@ impl Default for Settings {
             max_repetitions: 25,
             max_results: 0,
             ping_timeout_ms: 2000,
+            poll_interval_s: 5,
+            trap_port: 162,
+            trap_listen: false,
+            discovery_timeout_ms: 1000,
         }
     }
 }
@@ -257,6 +309,7 @@ impl Config {
             .map(|p| p.id)
             .chain(self.device_types.iter().map(|d| d.id))
             .chain(self.hosts.iter().map(|h| h.id))
+            .chain(self.watches.iter().map(|w| w.id))
             .max()
             .unwrap_or(0);
         self.next_id = self.next_id.max(max_used) + 1;
@@ -291,6 +344,20 @@ impl Config {
     }
     pub fn remove_host(&mut self, id: Id) {
         self.hosts.retain(|h| h.id != id);
+        self.watches.retain(|w| w.host_id != id);
+    }
+
+    /// The SNMPv3 users of every profile, which the trap receiver accepts.
+    pub fn v3_users(&self) -> Vec<V3Params> {
+        let mut users: Vec<V3Params> = Vec::new();
+        for p in self.profiles.iter().filter(|p| p.version == Version::V3 && !p.username.is_empty()) {
+            if let Credentials::V3(params) = p.credentials()
+                && !users.iter().any(|u| u.username == params.username)
+            {
+                users.push(params);
+            }
+        }
+        users
     }
 
     /// Active MIBs for a host (empty means all installed).

@@ -3,11 +3,14 @@
 
 #[cfg(debug_assertions)]
 mod devshot;
+mod discovery;
 mod hosts;
 mod library;
+mod monitor;
 mod options;
 mod query;
 mod theme;
+mod traps;
 mod worker;
 
 use std::collections::{HashMap, HashSet};
@@ -44,6 +47,8 @@ fn main() -> eframe::Result {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Query,
+    Monitor,
+    Traps,
     Library,
     Hosts,
     Options,
@@ -138,6 +143,9 @@ struct App {
     installed_filter: String,
 
     hosts_ui: HostsUi,
+    monitor: monitor::MonitorUi,
+    traps: traps::TrapsUi,
+    discovery: discovery::DiscoverUi,
     /// Latest availability check per host.
     pings: HashMap<Id, PingState>,
     #[cfg(debug_assertions)]
@@ -209,6 +217,9 @@ impl App {
             installing: None,
             installed_filter: String::new(),
             hosts_ui: HostsUi::default(),
+            monitor: monitor::MonitorUi::default(),
+            traps: traps::TrapsUi::default(),
+            discovery: discovery::DiscoverUi::default(),
             pings: HashMap::new(),
             #[cfg(debug_assertions)]
             shot: devshot::Shot::from_env(),
@@ -295,6 +306,12 @@ impl App {
                         }
                     }
                 }
+                Event::Samples { poll, at, values } => self.on_samples(poll, at, values),
+                Event::TrapStatus { session, status } => self.on_trap_status(session, status),
+                Event::Trap { session, outcome } => self.on_trap(session, outcome),
+                Event::Scan { scan, progress } => self.on_scan(scan, progress),
+                Event::Saved(Ok(path)) => self.notify(format!("Saved {}", path.display()), false),
+                Event::Saved(Err(e)) => self.notify(e, true),
                 Event::Done { run, result, elapsed } => {
                     if self.running.as_ref().is_some_and(|r| r.run == run) {
                         let finished = self.running.take().unwrap();
@@ -348,9 +365,14 @@ impl App {
                 ui.add_space(-4.0);
                 ui.label(RichText::new("SNMP").size(17.0).strong().color(theme::ACCENT));
                 ui.add_space(18.0);
-                for (tab, label) in
-                    [(Tab::Query, "Query"), (Tab::Library, "MIB Library"), (Tab::Hosts, "Hosts & Profiles"), (Tab::Options, "Options")]
-                {
+                for (tab, label) in [
+                    (Tab::Query, "Query"),
+                    (Tab::Monitor, "Monitor"),
+                    (Tab::Traps, "Traps"),
+                    (Tab::Library, "MIB Library"),
+                    (Tab::Hosts, "Hosts & Profiles"),
+                    (Tab::Options, "Options"),
+                ] {
                     let on = self.tab == tab;
                     let text = RichText::new(label).color(if on { egui::Color32::WHITE } else { theme::DIM });
                     let button = egui::Button::new(text).fill(if on { theme::RAISED } else { egui::Color32::TRANSPARENT });
@@ -417,6 +439,8 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.pump_events();
         self.ensure_view();
+        self.ensure_poll();
+        self.ensure_traps();
         let zoom = self.config.ui.zoom.clamp(0.5, 3.0);
         if (ui.ctx().zoom_factor() - zoom).abs() > 0.001 {
             ui.ctx().set_zoom_factor(zoom);
@@ -444,6 +468,8 @@ impl eframe::App for App {
             });
         match self.tab {
             Tab::Query => self.query_tab(ui),
+            Tab::Monitor => self.monitor_tab(ui),
+            Tab::Traps => self.traps_tab(ui),
             Tab::Library => self.library_tab(ui),
             Tab::Hosts => self.hosts_tab(ui),
             Tab::Options => self.options_tab(ui),

@@ -114,6 +114,64 @@ impl Catalog {
             .or_else(|| all.first().copied())
     }
 
+    /// Names the kind of device from what it reports about itself, or `None`
+    /// when the evidence does not single one out. A wrong name is worse than
+    /// none, so this is deliberately cautious:
+    ///
+    /// - the longest catalog sysObjectID that the device's own starts with
+    ///   decides, if exactly one kind of device lists it;
+    /// - if several do (many products are built on net-snmp and report its
+    ///   generic OID), a catalog keyword found in sysDescr must pick one;
+    /// - without a sysObjectID match, only a keyword that a single kind of
+    ///   device uses counts.
+    pub fn identify(&self, sys_object_id: Option<&crate::oid::Oid>, sys_descr: &str) -> Option<usize> {
+        const NET_SNMP: &str = "1.3.6.1.4.1.8072";
+        let descr = sys_descr.to_lowercase();
+        let mut uses: HashMap<String, usize> = HashMap::new();
+        for d in &self.devices {
+            for k in &d.keywords {
+                *uses.entry(k.to_lowercase()).or_default() += 1;
+            }
+        }
+        // Length of the most specific keyword of `d` found in sysDescr. Words
+        // many kinds of device share ("Linux"), and bare model numbers, say nothing.
+        let keyword = |d: &Device, max_uses: usize| {
+            d.keywords
+                .iter()
+                .map(|k| k.to_lowercase())
+                .filter(|k| k.len() >= 5 && !k.chars().all(|c| c.is_ascii_digit()) && uses[k] <= max_uses && descr.contains(k.as_str()))
+                .map(|k| k.len())
+                .max()
+        };
+        if let Some(oid) = sys_object_id {
+            let own = format!("{oid}.");
+            // Anything shorter than an enterprise number (1.3.6.1.4.1.N) identifies nobody.
+            let matched = |d: &Device| {
+                d.sysobjectids
+                    .iter()
+                    .map(|s| s.trim_matches('.'))
+                    .filter(|s| s.split('.').count() >= 7 && own.starts_with(&format!("{s}.")))
+                    .map(str::len)
+                    .max()
+            };
+            let lengths: Vec<(usize, usize)> = self.devices.iter().enumerate().filter_map(|(i, d)| Some((i, matched(d)?))).collect();
+            if let Some(best) = lengths.iter().map(|m| m.1).max() {
+                let candidates: Vec<usize> = lengths.iter().filter(|m| m.1 == best).map(|m| m.0).collect();
+                let generic = own.starts_with(&format!("{NET_SNMP}."));
+                if candidates.len() == 1 && !generic {
+                    return Some(candidates[0]);
+                }
+                let by_keyword = candidates.iter().filter_map(|i| Some((*i, keyword(&self.devices[*i], 2)?))).max_by_key(|m| m.1);
+                if let Some((i, _)) = by_keyword {
+                    return Some(i);
+                }
+                // A plain Linux machine running net-snmp.
+                return candidates.into_iter().find(|i| self.devices[*i].os == "linux" && descr.starts_with("linux "));
+            }
+        }
+        self.devices.iter().enumerate().filter_map(|(i, d)| Some((i, keyword(d, 1)?))).filter(|m| m.1 >= 6).max_by_key(|m| m.1).map(|m| m.0)
+    }
+
     /// Searches by free text such as "Cisco 3850", "juniper", "IF-MIB" or a
     /// sysObjectID. Terms that match nothing are ignored as long as another
     /// term matches, so a model number the catalog does not know still
@@ -312,6 +370,22 @@ mod tests {
         for e in ESSENTIALS {
             assert!(c.find_module(e, "").is_some(), "{e} missing from catalog");
         }
+    }
+
+    #[test]
+    fn identifies_devices_only_when_sure() {
+        let c = Catalog::bundled();
+        let name = |oid: &str, descr: &str| c.identify(Some(&oid.parse().unwrap()), descr).map(|i| c.devices[i].text.as_str());
+        assert_eq!(name("1.3.6.1.4.1.14988.1", "RouterOS RB4011iGS+"), Some("Mikrotik RouterOS"));
+        assert_eq!(name("1.3.6.1.4.1.9.1.2683", "Cisco IOS Software [Cupertino], Catalyst L3 Switch Software"), Some("Cisco IOS-XE"));
+        // net-snmp's generic OIDs are shared by dozens of products: the description has to decide.
+        assert_eq!(name("1.3.6.1.4.1.8072.3.2.255", "Darwin host.local 27.3.0 Darwin Kernel Version 27.3.0"), None);
+        assert_eq!(name("1.3.6.1.4.1.8072.3.2.10", "Linux nas 6.1.0-18-amd64 #1 SMP x86_64"), Some("Linux"));
+        assert_eq!(name("1.3.6.1.4.1.8072.3.2.10", "Linux edge 5.15 VeloCloud Edge"), Some("VMware SD-WAN"));
+        assert_eq!(name("1.3.6.1.4.1.8072.3.2.10", "Some appliance"), None);
+        // Nothing to go on.
+        assert_eq!(c.identify(None, ""), None);
+        assert_eq!(name("1.3.6.1.4.1.999999.1", "Widget 3000"), None);
     }
 
     #[test]

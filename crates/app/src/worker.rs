@@ -6,13 +6,14 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
 use super_snmp_core::catalog::{self, Catalog, InstallReport};
 use super_snmp_core::mib::{Library, MibView};
 use super_snmp_core::search::{SearchHit, SearchIndex};
-use super_snmp_core::{Oid, Session, SnmpError, Target, Value, VarBind};
+use super_snmp_core::v3::V3Params;
+use super_snmp_core::{Oid, Session, SnmpError, Target, Value, VarBind, discover, poll, trap};
 
 #[derive(Clone, Debug)]
 pub struct ModuleInfo {
@@ -103,6 +104,33 @@ pub enum Event {
         result: Result<(), String>,
         elapsed: Duration,
     },
+    /// One round of readings for the Monitor tab, by watch id.
+    Samples {
+        poll: u64,
+        at: SystemTime,
+        values: Vec<(u64, Result<Value, String>)>,
+    },
+    /// The trap receiver started (with its port), or could not.
+    TrapStatus {
+        session: u64,
+        status: Result<u16, String>,
+    },
+    Trap {
+        session: u64,
+        outcome: trap::Outcome,
+    },
+    Scan {
+        scan: u64,
+        progress: ScanProgress,
+    },
+    /// A file chosen in a save dialog was written, or could not be.
+    Saved(Result<PathBuf, String>),
+}
+
+pub enum ScanProgress {
+    Found(discover::Found),
+    Done(usize),
+    Finished,
 }
 
 #[derive(Clone)]
@@ -265,6 +293,117 @@ impl Workers {
             let report = super_snmp_core::ping::check(&address, target, timeout);
             let _ = ev.send(Event::Ping { host, report });
             ctx.request_repaint();
+        });
+    }
+
+    /// Asks where to save and writes `text` there. Like every native dialog,
+    /// this runs off the UI thread.
+    pub fn save_text(&self, suggested_name: String, text: String) {
+        if self.picking.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (ev, picking, ctx) = (self.events.clone(), self.picking.clone(), self.ctx.clone());
+        let spawned = std::thread::Builder::new().name("file-dialog".into()).spawn(move || {
+            if let Some(path) = rfd::FileDialog::new().set_title("Export").set_file_name(suggested_name).save_file() {
+                let result =
+                    std::fs::write(&path, text).map(|()| path.clone()).map_err(|e| format!("Cannot write {}: {e}", path.display()));
+                let _ = ev.send(Event::Saved(result));
+            }
+            picking.store(false, Ordering::SeqCst);
+            ctx.request_repaint();
+        });
+        if spawned.is_err() {
+            self.picking.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Polls each host's watched objects every `interval` until `cancel` is
+    /// set. Hosts get a thread each, so one that is down does not delay the others.
+    pub fn poll(&self, poll: u64, interval: Duration, groups: Vec<(Target, Vec<(u64, Oid)>)>, cancel: Arc<AtomicBool>) {
+        for (target, watches) in groups {
+            let (ev, ctx, cancel) = (self.events.clone(), self.ctx.clone(), cancel.clone());
+            let _ = std::thread::Builder::new().name("poll".into()).spawn(move || {
+                let oids: Vec<Oid> = watches.iter().map(|(_, o)| o.clone()).collect();
+                let mut session: Option<Session> = None;
+                while !cancel.load(Ordering::Relaxed) {
+                    let started = Instant::now();
+                    let at = SystemTime::now();
+                    if session.is_none() {
+                        session = Session::open(target.clone()).ok();
+                    }
+                    let results = match session.as_mut() {
+                        Some(s) => poll::get_many(s, &oids),
+                        None => oids.iter().map(|_| Err("cannot reach the host".to_string())).collect(),
+                    };
+                    // Start afresh after a round with no answers at all: the device may have restarted.
+                    if results.iter().all(|r| r.is_err()) {
+                        session = None;
+                    }
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let values = watches.iter().map(|(id, _)| *id).zip(results).collect();
+                    let _ = ev.send(Event::Samples { poll, at, values });
+                    ctx.request_repaint();
+                    while started.elapsed() < interval && !cancel.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(50).min(interval.saturating_sub(started.elapsed())));
+                    }
+                }
+            });
+        }
+    }
+
+    /// Receives traps and informs on `port` until `cancel` is set.
+    pub fn listen(&self, session: u64, port: u16, users: Vec<V3Params>, cancel: Arc<AtomicBool>) {
+        let (ev, ctx) = (self.events.clone(), self.ctx.clone());
+        let _ = std::thread::Builder::new().name("traps".into()).spawn(move || {
+            let send = |e: Event| {
+                let _ = ev.send(e);
+                ctx.request_repaint();
+            };
+            // A listener that was just stopped may hold the port for a moment longer.
+            let mut bound = trap::Listener::bind(port, users.clone());
+            for _ in 0..8 {
+                if bound.is_ok() || cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+                bound = trap::Listener::bind(port, users.clone());
+            }
+            let mut listener = match bound {
+                Ok(l) => l,
+                Err(e) => return send(Event::TrapStatus { session, status: Err(e) }),
+            };
+            send(Event::TrapStatus { session, status: Ok(listener.port()) });
+            while !cancel.load(Ordering::Relaxed) {
+                match listener.poll(Duration::from_millis(200)) {
+                    Some(trap::Outcome::Ignored) | None => {}
+                    Some(outcome) => send(Event::Trap { session, outcome }),
+                }
+            }
+        });
+    }
+
+    /// Looks for SNMP devices at the given addresses.
+    pub fn scan(
+        &self,
+        scan: u64,
+        addresses: Vec<std::net::Ipv4Addr>,
+        probes: Vec<discover::Probe>,
+        timeout: Duration,
+        cancel: Arc<AtomicBool>,
+    ) {
+        let (ev, ctx) = (self.events.clone(), self.ctx.clone());
+        let _ = std::thread::Builder::new().name("discover".into()).spawn(move || {
+            let send = |progress: ScanProgress| {
+                let _ = ev.send(Event::Scan { scan, progress });
+                ctx.request_repaint();
+            };
+            discover::scan(&addresses, &probes, timeout, &cancel, |p| match p {
+                discover::Progress::Found(f) => send(ScanProgress::Found(f)),
+                discover::Progress::Done(n) => send(ScanProgress::Done(n)),
+            });
+            send(ScanProgress::Finished);
         });
     }
 
