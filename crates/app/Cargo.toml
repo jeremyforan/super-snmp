@@ -1,0 +1,11 @@
+[package]
+name = "super-snmp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+super-snmp-core = { path = "../core" }
+eframe = "0.38"
+egui_extras = "0.38"
+rfd = "0.18"

@@ -1,0 +1,47 @@
+# Model-family keywords that the LibreNMS definitions do not carry.
+# Format: <librenms os name>: keyword, keyword, ...
+# Keywords are matched as case-insensitive substrings of search terms, so
+# "3850" here makes a search for "Cisco 3850" land on IOS-XE.
+iosxe: catalyst, 3650, 3850, 9200, 9300, 9400, 9500, 9600, 9800, asr1000, asr 1000, isr4000, isr 4000, csr1000v
+ios: catalyst, 2960, 3560, 3750, 4500, 6500, 1900, 2900, 3900, isr, 800 series
+nxos: nexus, 3000, 5000, 7000, 9000, n9k, n5k, n7k, n3k
+iosxr: asr9000, asr 9000, ncs, crs
+asa: asa, 5505, 5506, 5510, 5515, 5525, 5545, firepower
+ciscowlc: wlc, wireless lan controller, 2504, 5508, 5520, aironet
+ciscosb: small business, sg300, sg350, sg500, sf300, cbs350
+junos: ex2300, ex3400, ex4300, ex4600, qfx5100, qfx5120, mx80, mx204, mx480, srx300, srx340, srx1500, srx
+arubaos: aruba controller, 7005, 7010, 7030, 7205, mobility controller
+arubaos-cx: aruba cx, 6100, 6200, 6300, 6400, 8320, 8325, 8360
+procurve: procurve, aruba 2530, aruba 2540, aruba 2930, 2530, 2540, 2920, 2930, 5400
+unifi: unifi, uap, u6, u7, nanohd, ac pro, ac lite, access point
+edgeswitch: edgeswitch, unifi switch, usw
+edgeos: edgerouter, edgemax
+airos: airmax, nanostation, nanobeam, powerbeam, litebeam, rocket
+routeros: mikrotik, routerboard, ccr, crs, hap, rb4011, rb5009
+fortigate: fortigate, fortinet, 60e, 60f, 100e, 100f, 200f
+panos: palo alto, pa-220, pa-440, pa-820, pa-3220, pa-5220
+arista_eos: arista, 7050, 7060, 7280, 7500
+extremeware: extreme, summit
+xos: extreme, exos, summit x440, x450, x460, x670
+vrp: huawei, s5700, s6700, s5720, ce6800, ne40
+comware: h3c, hpe comware, 5130, 5500, 5900, a5120
+dell-os10: dell os10, s4048, s5248, z9100
+powerconnect: powerconnect, dell n-series, n1500, n2000, n3000
+dnos: force10, dell networking, s4810, s6000
+linux: linux, net-snmp
+windows: windows server, microsoft
+vmware-esxi: esxi, vsphere, vmware
+dsm: synology, diskstation, rackstation, dsm
+qnap: qnap, turbo nas
+apc: apc, smart-ups, symmetra, schneider, netbotz, rack pdu
+sophos: sophos, xg firewall
+pfsense: pfsense, netgate
+opnsense: opnsense
+ruckuswireless: ruckus, r510, r610, r710, zoneflex
+ruckuswireless-sz: smartzone, ruckus sz
+netgear: netgear, prosafe, gs724, gs748
+timos: nokia, alcatel-lucent, 7750, 7450, 7210, sr os
+aos: alcatel, omniswitch
+tplink: tp-link, jetstream, t1600, t2600
+hpe-ilo: ilo, proliant
+drac: idrac, poweredge

@@ -1,0 +1,19 @@
+[package]
+name = "super-snmp-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+directories = "6"
+nucleo-matcher = "0.3"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+md5 = { package = "md-5", version = "0.11" }
+sha1 = "0.11"
+sha2 = "0.11"
+aes = "0.9"
+des = "0.9"
