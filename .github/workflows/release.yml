@@ -115,6 +115,16 @@ jobs:
             echo "::notice::No notarization secrets: the app will be signed but not notarized."
           fi
 
+      # cargo-packager fetches this launcher without the execute bit for
+      # other users, which the AppImage tool refuses. Putting it in the
+      # cache first, with the right mode, makes cargo-packager use this copy.
+      - name: Prepare the AppImage launcher
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p ~/.cache/.cargo-packager/AppImage
+          curl -fsSL -o ~/.cache/.cargo-packager/AppImage/AppRun-x86_64 https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          chmod 755 ~/.cache/.cargo-packager/AppImage/AppRun-x86_64
+
       - name: Build
         run: cargo build --release -p super-snmp --target ${{ matrix.target }}
 
