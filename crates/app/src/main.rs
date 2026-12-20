@@ -34,7 +34,8 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Super SNMP")
             .with_inner_size([1360.0, 840.0])
-            .with_min_inner_size([980.0, 600.0]),
+            .with_min_inner_size([980.0, 600.0])
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icons/256x256.png")).unwrap_or_default()),
         ..Default::default()
     };
     eframe::run_native("Super SNMP", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
@@ -433,6 +434,14 @@ impl eframe::App for App {
             self.jump_to(ENTERPRISES.parse().unwrap());
         }
         self.top_bar(ui);
+        egui::Panel::bottom("version_bar")
+            .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(14, 3)))
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(theme::dim(format!("Super SNMP {VERSION}")).small());
+                });
+            });
         match self.tab {
             Tab::Query => self.query_tab(ui),
             Tab::Library => self.library_tab(ui),
@@ -448,6 +457,9 @@ impl eframe::App for App {
         }
     }
 }
+
+/// The version from Cargo.toml, as shown at the bottom of the window.
+pub const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
 /// Where vendor MIBs live.
 pub const ENTERPRISES: &str = "1.3.6.1.4.1";

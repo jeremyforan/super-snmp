@@ -7,6 +7,9 @@ default-members = ["crates/app", "crates/core"]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+authors = ["Jeremy Foran"]
+repository = "https://github.com/jeremyforan/super-snmp"
+homepage = "https://github.com/jeremyforan/super-snmp"
 
 [profile.dev.package."*"]
 opt-level = 2

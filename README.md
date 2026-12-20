@@ -20,7 +20,22 @@ The name is a nod to the Super NES.
 - **Ping**: an ICMP echo and an SNMP request, so you can tell "the device is down" from "the credentials are wrong".
 - **No runtime dependencies**: no net-snmp, libsmi, OpenSSL or Python on the machine. The SNMP engine and the MIB parser are part of this project.
 
-## Build and run
+## Install
+
+Download the installer for your system from the [latest release](https://github.com/jeremyforan/super-snmp/releases/latest):
+
+| System | File |
+|---|---|
+| macOS, Apple silicon | `Super-SNMP_<version>_aarch64.dmg` |
+| macOS, Intel | `Super-SNMP_<version>_x64.dmg` |
+| Windows | the `-setup.exe` installer, or the `.msi` |
+| Linux | the `.deb`, or the `.AppImage` |
+
+`SHA256SUMS.txt` in each release lists the checksums.
+
+The installers are not code-signed yet. On macOS, right-click the app and choose Open the first time, or allow it under System Settings > Privacy & Security. On Windows, SmartScreen will ask you to confirm.
+
+## Build from source
 
 You need a recent Rust toolchain (1.95 or newer).
 
@@ -33,6 +48,17 @@ To try it without touching your real settings, point it at a scratch directory:
 ```sh
 SUPER_SNMP_HOME=/tmp/super-snmp cargo run
 ```
+
+## Packaging and releases
+
+Installers are built with [cargo-packager](https://github.com/crabnebula-dev/cargo-packager); the configuration is in `crates/app/Cargo.toml`.
+
+```sh
+cargo install cargo-packager --locked
+cargo build --release -p super-snmp && cargo packager --release -p super-snmp
+```
+
+Pushing a tag such as `v0.2.0` (matching the version in `Cargo.toml`) runs `.github/workflows/release.yml`, which builds every installer and publishes a GitHub release.
 
 ## Tests
 

@@ -3,9 +3,43 @@ name = "super-snmp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "A desktop SNMP client with searchable MIBs and one-click MIB installs"
+build = "build.rs"
 
 [dependencies]
 super-snmp-core = { path = "../core" }
 eframe = "0.38"
 egui_extras = "0.38"
 rfd = "0.18"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+# Installers and app bundles, built with cargo-packager:
+#   cargo build --release -p super-snmp && cargo packager --release -p super-snmp
+# The release workflow runs this on each operating system.
+[package.metadata.packager]
+product-name = "Super SNMP"
+identifier = "io.github.jeremyforan.super-snmp"
+category = "Utility"
+publisher = "Jeremy Foran"
+copyright = "Copyright (c) 2026 Jeremy Foran"
+license-file = "../../LICENSE"
+out-dir = "../../dist"
+icons = [
+    "assets/icons/32x32.png",
+    "assets/icons/128x128.png",
+    "assets/icons/256x256.png",
+    "assets/icons/512x512.png",
+    "assets/icons/icon.icns",
+    "assets/icons/icon.ico",
+]
+
+[package.metadata.packager.macos]
+minimum-system-version = "11.0"
+
+[package.metadata.packager.deb]
+section = "net"
