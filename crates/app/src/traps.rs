@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, Align, Layout, RichText, Sense};
 use egui_extras::{Column, TableBuilder};
@@ -49,6 +49,23 @@ pub struct TrapsUi {
     selected: Option<usize>,
     filter: String,
     autostart_done: bool,
+    /// Notifications that arrived while another tab was open.
+    pub unread: usize,
+    /// What "Clear" removed, kept for a few seconds so it can be undone.
+    cleared: Option<(Vec<Row>, Instant)>,
+}
+
+/// How long a clear can be undone.
+const UNDO_WINDOW: Duration = Duration::from_secs(10);
+
+impl TrapsUi {
+    /// The port the receiver is listening on, if it is.
+    pub fn listening(&self) -> Option<u16> {
+        match self.state {
+            Listening::On(port) => Some(port),
+            _ => None,
+        }
+    }
 }
 
 impl Default for TrapsUi {
@@ -62,6 +79,8 @@ impl Default for TrapsUi {
             selected: None,
             filter: String::new(),
             autostart_done: false,
+            unread: 0,
+            cleared: None,
         }
     }
 }
@@ -141,6 +160,9 @@ impl App {
         let mut row = Row { received, time: date_time(received)[11..].to_string(), source, entry, haystack: String::new() };
         row.haystack = format!("{} {} {}", row.source, self.trap_name(&row.entry), self.trap_summary(&row.entry)).to_lowercase();
         self.traps.rows.push(row);
+        if self.tab != Tab::Traps {
+            self.traps.unread += 1;
+        }
         if self.traps.rows.len() > MAX_ROWS {
             let extra = self.traps.rows.len() - MAX_ROWS;
             self.traps.rows.drain(..extra);
@@ -198,11 +220,17 @@ impl App {
 
     pub fn traps_tab(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
-        egui::Panel::right("trap_details")
-            .default_size(340.0)
-            .size_range(240.0..=560.0)
-            .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::same(14)))
-            .show(ui, |ui| self.trap_details(ui));
+        if self.traps.cleared.as_ref().is_some_and(|c| c.1.elapsed() > UNDO_WINDOW) {
+            self.traps.cleared = None;
+        }
+        // Like the Query tab's details: there only while something is selected.
+        if self.traps.selected.is_some_and(|i| i < self.traps.rows.len()) {
+            egui::Panel::right("trap_details")
+                .default_size(340.0)
+                .size_range(240.0..=560.0)
+                .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::same(14)))
+                .show(ui, |ui| self.trap_details(ui));
+        }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::same(16))).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Traps").size(20.0).strong());
@@ -230,6 +258,10 @@ impl App {
                             .add(egui::DragValue::new(&mut self.config.settings.trap_port).range(1..=65535).speed(1.0))
                             .on_hover_text("162 is the standard trap port. Some systems only let an administrator use ports below 1024.")
                             .changed();
+                        // Say so before the attempt fails, on the systems where it will.
+                        if cfg!(target_os = "linux") && self.config.settings.trap_port < 1024 {
+                            ui.label(dim("needs administrator rights; try 1162").small());
+                        }
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -237,27 +269,37 @@ impl App {
                     if ui.add_enabled(any, egui::Button::new("Export CSV…")).clicked() {
                         self.workers.save_text("super-snmp-traps.csv".into(), self.traps_csv());
                     }
-                    if ui.add_enabled(any, egui::Button::new("Clear")).clicked() {
-                        self.traps.rows.clear();
+                    if self.traps.cleared.is_some() {
+                        if ui.add(theme::primary_button("Undo clear")).clicked()
+                            && let Some((mut old, _)) = self.traps.cleared.take()
+                        {
+                            // What has arrived since stays after what comes back.
+                            self.traps.selected = self.traps.selected.map(|s| s + old.len());
+                            old.append(&mut self.traps.rows);
+                            self.traps.rows = old;
+                        }
+                        ui.ctx().request_repaint_after(Duration::from_millis(500));
+                    } else if ui
+                        .add_enabled(any, egui::Button::new("Clear"))
+                        .on_hover_text("Empty the list. Can be undone for a few seconds.")
+                        .clicked()
+                    {
+                        self.traps.cleared = Some((std::mem::take(&mut self.traps.rows), Instant::now()));
                         self.traps.selected = None;
                     }
-                    ui.add(egui::TextEdit::singleline(&mut self.traps.filter).hint_text("Filter").desired_width(160.0));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.traps.filter)
+                            .hint_text("Filter")
+                            .background_color(theme::PANEL)
+                            .desired_width(180.0),
+                    );
                 });
             });
             if let Listening::Failed(e) = &self.traps.state {
                 ui.add_space(4.0);
                 ui.label(RichText::new(format!("Could not start: {e}")).color(theme::RED));
             }
-            ui.horizontal(|ui| {
-                if ui
-                    .checkbox(&mut self.config.settings.trap_listen, "Start listening when Super SNMP opens")
-                    .on_hover_text("Traps are only received while this program is running.")
-                    .changed()
-                {
-                    changed = true;
-                }
-            });
-            ui.add_space(6.0);
+            ui.add_space(10.0);
             if self.traps.rows.is_empty() {
                 self.traps_empty(ui);
             } else {
@@ -288,6 +330,8 @@ impl App {
             if self.config.v3_users().is_empty() && ui.button("Set up a v3 profile").clicked() {
                 self.tab = Tab::Hosts;
             }
+            ui.add_space(6.0);
+            ui.label(dim("Traps arrive only while Super SNMP is open. Options can start the receiver with the app.").small());
         });
     }
 
@@ -302,7 +346,10 @@ impl App {
         }
         let selected = self.traps.selected;
         let mut select = None;
+        // A new width starts the columns afresh, so opening the details does not push Kind out of view.
+        let salt = ("traps", ui.available_width().round() as i32);
         TableBuilder::new(ui)
+            .id_salt(salt)
             .striped(true)
             .resizable(true)
             .sense(Sense::click())
@@ -362,8 +409,16 @@ impl App {
         let view = self.view.clone();
         let mut copy: Option<String> = None;
         let mut jump: Option<Oid> = None;
+        let mut close = false;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.label(RichText::new(self.trap_name(&row.entry)).size(18.0).strong());
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    close = theme::close_button(ui).on_hover_text("Hide the details").clicked();
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(self.trap_name(&row.entry)).size(18.0).strong()).truncate());
+                    });
+                });
+            });
             ui.label(dim(format!("{}   from {}", date_time(row.received), row.source)));
             ui.add_space(8.0);
             let n = match &row.entry {
@@ -438,6 +493,9 @@ impl App {
         }
         if let Some(oid) = jump {
             self.jump_to(oid);
+        }
+        if close {
+            self.traps.selected = None;
         }
     }
 }

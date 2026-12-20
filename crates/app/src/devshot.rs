@@ -11,7 +11,8 @@
 //! `catalog=<text>`, `install` (the catalog's suggested MIBs), `ping` (every host), `select=<object name>`, `host=<index>`, `edit` (open the
 //! first host, device type and profile editors).
 //! More steps: `tab=monitor|traps|options`, `watch=<instance>` (monitor it), `listen=<port>` (start the
-//! trap receiver), `trap=<n>` (select the nth newest), `discover=<range>` (scan), `add_found`, `export=<csv path>`.
+//! trap receiver), `trap=<n>` (select the nth newest), `discover=<range>` (scan), `add_found`, `export=<csv path>`,
+//! `tree=off` (hide the MIB tree), `add_value=<text>` (the Monitor tab's add row).
 //! `SUPER_SNMP_THEN` holds a second script that runs half-way to the screenshot, for steps that need the
 //! results of the first.
 //! The window closes once the image is written.
@@ -112,6 +113,9 @@ impl App {
                     self.start_scan();
                 }
                 "add_found" => self.add_all_found(),
+                "tree" => self.browser_open = value != "off",
+                // Opens the Monitor tab's "add a value" row with this text typed in.
+                "add_value" => self.monitor_type(value),
                 "delete_host" => self.delete_first_host(),
                 "jump" => {
                     if let Ok(oid) = value.parse() {

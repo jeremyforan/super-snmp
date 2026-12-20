@@ -182,6 +182,8 @@ impl App {
                         ui.add_space(4.0);
                     }
                 });
+                ui.label(dim(format!("Super SNMP {}", crate::VERSION)).small());
+                ui.add_space(12.0);
             });
         });
 

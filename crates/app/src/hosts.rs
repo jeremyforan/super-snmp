@@ -190,15 +190,6 @@ impl App {
 
         let mut changed = false;
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::same(24))).show(ui, |ui| {
-            egui::Panel::bottom("hosts_footer")
-                .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 4)))
-                .show_separator_line(false)
-                .show(ui, |ui| {
-                    ui.label(
-                        dim(format!("Settings, including credentials, are stored unencrypted in {}", self.paths.config_file.display()))
-                            .small(),
-                    );
-                });
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.set_max_width(640.0);
                 changed = match self.hosts_ui.sel {
@@ -344,7 +335,7 @@ impl App {
             ui.label(dim(self.config.hosts.len().to_string()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let on = self.hosts_ui.sel == Some(Sel::Discover);
-                let discover = egui::Button::new(RichText::new("Discover…").small()).selected(on);
+                let discover = egui::Button::new(RichText::new("Discover…").small()).small().selected(on);
                 if ui.add(discover).on_hover_text("Scan a network for SNMP devices and add them as hosts").clicked() {
                     acts.push(Act::Select(Sel::Discover));
                 }
@@ -612,6 +603,13 @@ impl App {
             acts.push(Act::NewType);
         }
         step(ui, 3, false, "Hosts", "Type an address under a device type in the list on the left and press Enter.", None);
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(dim("Or let Super SNMP look for devices:"));
+            if ui.button("Find devices on my network").clicked() {
+                acts.push(Act::Select(Sel::Discover));
+            }
+        });
     }
 
     fn detail_header(&mut self, ui: &mut egui::Ui, kind: &str, title: &str, sel: Sel, acts: &mut Vec<Act>) {
@@ -904,6 +902,14 @@ impl App {
                 changed |= field(ui, "Community", |ui| secret(ui, &mut p.community, *show));
             }
             ui.checkbox(show, "Show secrets");
+            // Said where the secrets are typed, not at the foot of the window.
+            ui.add(
+                egui::Label::new(
+                    dim(format!("Credentials are saved unencrypted in {}, readable only by you.", self.paths.config_file.display()))
+                        .small(),
+                )
+                .wrap(),
+            );
         });
         ui.add_space(10.0);
 

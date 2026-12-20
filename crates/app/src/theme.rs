@@ -90,6 +90,44 @@ pub fn primary_button(text: &str) -> egui::Button<'_> {
     egui::Button::new(egui::RichText::new(text).color(Color32::WHITE).strong()).fill(ACCENT_DARK).stroke(Stroke::new(1.0, ACCENT))
 }
 
+/// A small square button drawn with strokes, for the two icons the app needs.
+fn icon_button(ui: &mut egui::Ui, paint: impl FnOnce(&egui::Painter, egui::Rect, Color32)) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 6, HOVER);
+    }
+    let color = if resp.hovered() { Color32::WHITE } else { DIM };
+    paint(ui.painter(), egui::Rect::from_center_size(rect.center(), egui::vec2(14.0, 12.0)), color);
+    resp
+}
+
+/// A cross, for closing a panel.
+pub fn close_button(ui: &mut egui::Ui) -> egui::Response {
+    icon_button(ui, |painter, r, color| {
+        let r = egui::Rect::from_center_size(r.center(), egui::vec2(9.0, 9.0));
+        let stroke = Stroke::new(1.5, color);
+        painter.line_segment([r.left_top(), r.right_bottom()], stroke);
+        painter.line_segment([r.right_top(), r.left_bottom()], stroke);
+    })
+}
+
+/// A window with its left pane marked, for showing and hiding a side panel.
+pub fn sidebar_button(ui: &mut egui::Ui, open: bool) -> egui::Response {
+    icon_button(ui, |painter, r, color| {
+        let pane = egui::Rect::from_min_max(r.min, egui::pos2(r.left() + 5.0, r.bottom()));
+        if open {
+            painter.rect_filled(pane, CornerRadius { nw: 2, sw: 2, ne: 0, se: 0 }, color.gamma_multiply(0.55));
+        }
+        painter.rect_stroke(r, 2, Stroke::new(1.3, color), egui::StrokeKind::Inside);
+        painter.line_segment([pane.right_top(), pane.right_bottom()], Stroke::new(1.3, color));
+    })
+}
+
+/// The shortcut modifier as this platform writes it.
+pub fn shortcut(key: &str) -> String {
+    if cfg!(target_os = "macos") { format!("\u{2318}{key}") } else { format!("Ctrl+{key}") }
+}
+
 pub fn dim(text: impl Into<String>) -> egui::RichText {
     egui::RichText::new(text).color(DIM)
 }

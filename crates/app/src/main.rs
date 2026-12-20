@@ -135,6 +135,12 @@ struct App {
     /// Object under the pointer (a table header); previewed in the details panel.
     hover_oid: Option<Oid>,
     hover_next: Option<Oid>,
+    /// Whether the MIB tree and search are on screen.
+    browser_open: bool,
+    /// The details panel was closed; it returns with the next selection.
+    details_dismissed: bool,
+    /// Result row under the pointer during the last frame.
+    hover_row: Option<usize>,
 
     // Library tab
     catalog_query: String,
@@ -212,6 +218,9 @@ impl App {
             copied: None,
             hover_oid: None,
             hover_next: None,
+            browser_open: true,
+            details_dismissed: false,
+            hover_row: None,
             catalog_query: String::new(),
             catalog_results: CatalogResults::default(),
             installing: None,
@@ -281,7 +290,10 @@ impl App {
                     self.pings.insert(host, PingState::Done(report, Instant::now()));
                 }
                 Event::Search { seq, hits } => {
-                    if seq == self.search_seq {
+                    // The Monitor tab's object picker shares the search thread.
+                    if seq == self.monitor.add_seq {
+                        self.monitor.add_hits = hits;
+                    } else if seq == self.search_seq {
                         self.search_hits = Some(hits);
                     }
                 }
@@ -365,19 +377,41 @@ impl App {
                 ui.add_space(-4.0);
                 ui.label(RichText::new("SNMP").size(17.0).strong().color(theme::ACCENT));
                 ui.add_space(18.0);
-                for (tab, label) in [
-                    (Tab::Query, "Query"),
-                    (Tab::Monitor, "Monitor"),
-                    (Tab::Traps, "Traps"),
-                    (Tab::Library, "MIB Library"),
-                    (Tab::Hosts, "Hosts & Profiles"),
-                    (Tab::Options, "Options"),
-                ] {
+                for (n, (tab, label)) in TABS.into_iter().enumerate() {
                     let on = self.tab == tab;
                     let text = RichText::new(label).color(if on { egui::Color32::WHITE } else { theme::DIM });
                     let button = egui::Button::new(text).fill(if on { theme::RAISED } else { egui::Color32::TRANSPARENT });
-                    if ui.add(button).clicked() {
+                    // Work that carries on while another tab is open is marked on its own tab.
+                    let working = match tab {
+                        Tab::Monitor => self.monitor.polling().then(|| {
+                            let n = self.config.watches.len();
+                            format!("Polling {n} {}", if n == 1 { "value" } else { "values" })
+                        }),
+                        Tab::Traps => self.traps.listening().map(|port| format!("Listening on UDP port {port}")),
+                        _ => None,
+                    };
+                    let resp = ui.add(button);
+                    if working.is_some() {
+                        ui.painter().circle_filled(resp.rect.right_top() + egui::vec2(-5.0, 7.0), 3.0, theme::GREEN);
+                    }
+                    let key = theme::shortcut(&(n + 1).to_string());
+                    let resp = resp.on_hover_text(match working {
+                        Some(w) => format!("{w}   {key}"),
+                        None => key,
+                    });
+                    if resp.clicked() {
                         self.tab = tab;
+                    }
+                    if tab == Tab::Traps && self.traps.unread > 0 {
+                        ui.add_space(-4.0);
+                        let count = if self.traps.unread > 99 { "99+".to_string() } else { self.traps.unread.to_string() };
+                        egui::Frame::new().fill(theme::ACCENT_DARK).corner_radius(8).inner_margin(egui::Margin::symmetric(6, 1)).show(
+                            ui,
+                            |ui| {
+                                ui.label(RichText::new(count).small().color(egui::Color32::WHITE))
+                                    .on_hover_text("Notifications received since you last looked");
+                            },
+                        );
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -388,17 +422,7 @@ impl App {
                         ui.label(theme::dim("Loading MIBs…"));
                         ui.spinner();
                     } else {
-                        let scope = if self.view_active.is_empty() {
-                            "all installed MIBs".to_string()
-                        } else {
-                            "this device type's MIBs".to_string()
-                        };
-                        ui.label(theme::dim(format!(
-                            "{} modules · {} objects",
-                            group_digits(self.view.modules.len()),
-                            group_digits(self.index.len())
-                        )))
-                        .on_hover_text(format!("The Query tab is using {scope}."));
+                        ui.label(theme::dim(VERSION).small()).on_hover_text(format!("Super SNMP {VERSION}"));
                     }
                 });
             });
@@ -452,20 +476,31 @@ impl eframe::App for App {
         }
         if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::K)) {
             self.tab = Tab::Query;
+            self.browser_open = true;
             self.focus_search = true;
+        }
+        const NUMBERS: [egui::Key; 6] =
+            [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6];
+        for (key, (tab, _)) in NUMBERS.into_iter().zip(TABS) {
+            if ui.input(|i| i.modifiers.command && i.key_pressed(key)) {
+                self.tab = tab;
+            }
+        }
+        if self.tab == Tab::Query {
+            if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::R)) {
+                self.run();
+            }
+            if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::B)) {
+                self.browser_open = !self.browser_open;
+            }
+        }
+        if self.tab == Tab::Traps {
+            self.traps.unread = 0;
         }
         if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::E)) {
             self.jump_to(ENTERPRISES.parse().unwrap());
         }
         self.top_bar(ui);
-        egui::Panel::bottom("version_bar")
-            .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(14, 3)))
-            .show_separator_line(false)
-            .show(ui, |ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(theme::dim(format!("Super SNMP {VERSION}")).small());
-                });
-            });
         match self.tab {
             Tab::Query => self.query_tab(ui),
             Tab::Monitor => self.monitor_tab(ui),
@@ -484,7 +519,16 @@ impl eframe::App for App {
     }
 }
 
-/// The version from Cargo.toml, as shown at the bottom of the window.
+const TABS: [(Tab, &str); 6] = [
+    (Tab::Query, "Query"),
+    (Tab::Monitor, "Monitor"),
+    (Tab::Traps, "Traps"),
+    (Tab::Library, "MIB Library"),
+    (Tab::Hosts, "Hosts & Profiles"),
+    (Tab::Options, "Options"),
+];
+
+/// The version from Cargo.toml, as shown in the top bar and under Options.
 pub const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
 /// Where vendor MIBs live.

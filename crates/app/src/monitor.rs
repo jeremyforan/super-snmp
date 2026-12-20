@@ -4,9 +4,11 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, Align, Align2, FontId, Layout, RichText, Sense, pos2, vec2};
+use super_snmp_core::mib::NodeKind;
+use super_snmp_core::search::SearchHit;
 use super_snmp_core::store::{Id, Watch, WatchMode};
 use super_snmp_core::{Oid, Target, Value, export, poll};
 
@@ -30,6 +32,15 @@ pub struct Series {
     mode: Option<WatchMode>,
 }
 
+/// How long a removal or a clear can be undone.
+const UNDO_WINDOW: Duration = Duration::from_secs(10);
+
+enum Undo {
+    /// A value taken off the tab: where it was, and its graph.
+    Removed(usize, Watch, Series),
+    Cleared(HashMap<Id, Series>),
+}
+
 pub struct MonitorUi {
     series: HashMap<Id, Series>,
     pub running: bool,
@@ -38,11 +49,40 @@ pub struct MonitorUi {
     next_poll: u64,
     /// Seconds of history on screen; 0 shows everything.
     window_s: u32,
+    undo: Option<(Undo, Instant)>,
+    /// The "add a value" row: open, its host, what was typed, and matching objects.
+    add_open: bool,
+    add_focus: bool,
+    add_host: Option<Id>,
+    add_text: String,
+    pub add_seq: u64,
+    pub add_hits: Vec<SearchHit>,
 }
 
 impl Default for MonitorUi {
     fn default() -> Self {
-        MonitorUi { series: HashMap::new(), running: false, poll: None, key: 0, next_poll: 1, window_s: 300 }
+        MonitorUi {
+            series: HashMap::new(),
+            running: false,
+            poll: None,
+            key: 0,
+            next_poll: 1,
+            window_s: 300,
+            undo: None,
+            add_open: false,
+            add_focus: false,
+            add_host: None,
+            add_text: String::new(),
+            add_seq: 0,
+            add_hits: Vec::new(),
+        }
+    }
+}
+
+impl MonitorUi {
+    /// Whether devices are being asked for values right now.
+    pub fn polling(&self) -> bool {
+        self.running && self.poll.is_some()
     }
 }
 
@@ -107,6 +147,10 @@ impl App {
             self.notify("Select a host first.", true);
             return;
         };
+        self.add_watch_on(host, oid);
+    }
+
+    fn add_watch_on(&mut self, host: Id, oid: Oid) {
         let label = self.view.format_oid(&oid);
         let numeric = oid.to_string();
         if self.config.watches.iter().any(|w| w.host_id == host && w.oid == numeric) {
@@ -117,7 +161,165 @@ impl App {
         self.config.watches.push(Watch { id, host_id: host, oid: numeric, label: label.clone(), mode: WatchMode::Auto });
         self.config_dirty = true;
         self.monitor.running = true;
-        self.notify(format!("Monitoring {label}. Open the Monitor tab to watch it."), false);
+        if self.tab != Tab::Monitor {
+            self.notify(format!("Monitoring {label}. Open the Monitor tab to watch it."), false);
+        }
+    }
+
+    /// What the text in the "add a value" row would monitor, or why it cannot be.
+    fn resolve_watch(&self, text: &str) -> Result<Oid, String> {
+        let oid = self.view.parse_oid(text.trim())?;
+        let Some((id, suffix)) = self.view.closest(&oid) else { return Ok(oid) };
+        let node = self.view.node(id);
+        match (node.kind, suffix.is_empty()) {
+            (NodeKind::Scalar, true) => Ok(oid.child(0)),
+            (_, false) => Ok(oid),
+            (NodeKind::Column, true) => Err(format!("{0} is a table column. Add the row to it, for example {0}.1", node.name)),
+            _ => Err(format!("{} is not a single value. Pick a scalar, or one cell of a table.", node.name)),
+        }
+    }
+
+    fn search_watch(&mut self) {
+        self.monitor.add_hits.clear();
+        if !self.monitor.add_text.trim().is_empty() {
+            self.search_seq += 1;
+            self.monitor.add_seq = self.search_seq;
+            self.workers.search(self.search_seq, self.monitor.add_text.clone(), self.index.clone());
+        }
+    }
+
+    /// The row that adds a value without leaving the tab.
+    fn add_row(&mut self, ui: &mut egui::Ui) {
+        let hosts: Vec<(Id, String)> = self.config.hosts.iter().map(|h| (h.id, h.label().to_string())).collect();
+        if hosts.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label(dim("There are no hosts to monitor yet."));
+                if ui.button("Set up a host").clicked() {
+                    self.tab = Tab::Hosts;
+                }
+            });
+            return;
+        }
+        if !self.monitor.add_host.is_some_and(|h| hosts.iter().any(|x| x.0 == h)) {
+            self.monitor.add_host = self.host.filter(|h| hosts.iter().any(|x| x.0 == *h)).or(Some(hosts[0].0));
+        }
+        let host = self.monitor.add_host.unwrap();
+        let resolved = self.resolve_watch(&self.monitor.add_text);
+        let typed = !self.monitor.add_text.trim().is_empty();
+        let mut add: Option<Oid> = None;
+        let mut close = false;
+        let mut pick: Option<usize> = None;
+        egui::Frame::new().fill(theme::PANEL).corner_radius(10).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let current = hosts.iter().find(|h| h.0 == host).map(|h| h.1.as_str()).unwrap_or_default();
+                egui::ComboBox::from_id_salt("watch_host").width(170.0).selected_text(current).show_ui(ui, |ui| {
+                    for (id, name) in &hosts {
+                        ui.selectable_value(&mut self.monitor.add_host, Some(*id), name);
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    close = theme::close_button(ui).on_hover_text("Done adding").clicked();
+                    if ui.add_enabled(resolved.is_ok(), theme::primary_button("Add")).clicked() {
+                        add = resolved.clone().ok();
+                    }
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut self.monitor.add_text)
+                            .hint_text("Search for an object, or type one with its row: ifInOctets.1, sysUpTime.0")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if std::mem::take(&mut self.monitor.add_focus) {
+                        edit.request_focus();
+                    }
+                    if edit.changed() {
+                        self.search_watch();
+                    }
+                    if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        add = resolved.clone().ok();
+                    }
+                });
+            });
+            // Only values that can be graphed are offered: scalars, and columns once a row is given.
+            let view = self.view.clone();
+            let offers: Vec<usize> = (0..self.monitor.add_hits.len())
+                .filter(|i| matches!(view.node(self.monitor.add_hits[*i].node).kind, NodeKind::Scalar | NodeKind::Column))
+                .take(6)
+                .collect();
+            match &resolved {
+                Ok(oid) if typed => {
+                    ui.label(dim(format!("Press Enter to monitor {}", view.format_oid(oid))).small());
+                }
+                Err(e) if typed && offers.is_empty() => {
+                    ui.label(dim(e).small());
+                }
+                _ => {}
+            }
+            for i in offers {
+                let node = view.node(self.monitor.add_hits[i].node);
+                let column = node.kind == NodeKind::Column;
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                    ui.painter().circle_filled(rect.center(), 3.5, theme::kind_color(node.kind));
+                    if ui.link(&node.name).on_hover_text(node.description.chars().take(300).collect::<String>()).clicked() {
+                        pick = Some(i);
+                    }
+                    ui.label(
+                        dim(if column { format!("{} · table column, needs a row", node.module) } else { node.module.clone() }).small(),
+                    );
+                });
+            }
+        });
+        ui.add_space(8.0);
+        if let Some(i) = pick {
+            let node = self.view.node(self.monitor.add_hits[i].node);
+            if node.kind == NodeKind::Scalar {
+                add = Some(node.oid.child(0));
+            } else {
+                // A column needs its row: leave the name in the field, ready for it.
+                self.monitor.add_text = format!("{}.", node.name);
+                self.monitor.add_focus = true;
+                self.monitor.add_hits.clear();
+            }
+        }
+        if let Some(oid) = add {
+            self.add_watch_on(host, oid);
+            self.monitor.add_text.clear();
+            self.monitor.add_hits.clear();
+            self.monitor.add_focus = true;
+        }
+        if close {
+            self.monitor.add_open = false;
+        }
+    }
+
+    /// For scripted screenshots: opens the "add a value" row with text in it.
+    #[cfg(debug_assertions)]
+    pub fn monitor_type(&mut self, text: &str) {
+        self.tab = Tab::Monitor;
+        self.monitor.add_open = true;
+        self.monitor.add_text = text.to_string();
+        self.search_watch();
+    }
+
+    fn undo_monitor(&mut self) {
+        match self.monitor.undo.take() {
+            Some((Undo::Removed(at, watch, series), _)) => {
+                self.monitor.series.insert(watch.id, series);
+                self.config.watches.insert(at.min(self.config.watches.len()), watch);
+                self.config_dirty = true;
+            }
+            Some((Undo::Cleared(old), _)) => {
+                for (id, mut series) in old {
+                    // Readings taken since the clear follow the ones brought back.
+                    if let Some(newer) = self.monitor.series.remove(&id) {
+                        series.points.extend(newer.points);
+                        (series.last, series.text, series.error) = (newer.last, newer.text, newer.error);
+                    }
+                    self.monitor.series.insert(id, series);
+                }
+            }
+            None => {}
+        }
     }
 
     /// Keeps the polling threads in step with the watches, the interval and
@@ -240,11 +442,22 @@ impl App {
     pub fn monitor_tab(&mut self, ui: &mut egui::Ui) {
         let mut remove: Option<Id> = None;
         let mut changed = false;
+        if self.monitor.undo.as_ref().is_some_and(|u| u.1.elapsed() > UNDO_WINDOW) {
+            self.monitor.undo = None;
+        }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::same(16))).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Monitor").size(20.0).strong());
                 ui.add_space(10.0);
                 let has = !self.config.watches.is_empty();
+                if ui
+                    .add(egui::Button::new("Add value…").selected(self.monitor.add_open))
+                    .on_hover_text("Pick an object to poll and graph")
+                    .clicked()
+                {
+                    self.monitor.add_open = !self.monitor.add_open;
+                    self.monitor.add_focus = self.monitor.add_open;
+                }
                 if self.monitor.running {
                     if ui
                         .add_enabled(has, egui::Button::new("Pause"))
@@ -276,100 +489,86 @@ impl App {
                     if ui.add_enabled(any, egui::Button::new("Export CSV…")).clicked() {
                         self.workers.save_text("super-snmp-monitor.csv".into(), self.monitor_csv());
                     }
-                    if ui.add_enabled(any, egui::Button::new("Clear graphs")).clicked() {
-                        self.monitor.series.clear();
+                    if ui
+                        .add_enabled(any, egui::Button::new("Clear graphs"))
+                        .on_hover_text("Forget the readings so far. Can be undone for a few seconds.")
+                        .clicked()
+                    {
+                        self.monitor.undo = Some((Undo::Cleared(std::mem::take(&mut self.monitor.series)), Instant::now()));
                     }
                 });
             });
             ui.add_space(10.0);
+            let mut undo = false;
+            if let Some((what, _)) = &self.monitor.undo {
+                let text = match what {
+                    Undo::Removed(_, watch, _) => format!("Removed {}", watch.label),
+                    Undo::Cleared(_) => "Cleared the graphs".to_string(),
+                };
+                egui::Frame::new().fill(theme::RAISED).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(text);
+                        undo = ui.add(theme::primary_button("Undo")).clicked();
+                    });
+                });
+                ui.add_space(8.0);
+                ui.ctx().request_repaint_after(Duration::from_millis(500));
+            }
+            if undo {
+                self.undo_monitor();
+            }
+            if self.monitor.add_open {
+                self.add_row(ui);
+            }
             if self.config.watches.is_empty() {
+                if self.monitor.add_open {
+                    return;
+                }
                 ui.vertical_centered(|ui| {
                     ui.add_space((ui.available_height() * 0.25).max(20.0));
                     ui.label(RichText::new("Nothing is being monitored yet").size(18.0).strong());
                     ui.add_space(4.0);
-                    ui.label(dim("On the Query tab, right-click a result or a table cell and choose Monitor this value,"));
-                    ui.label(dim("or select an object and press Monitor in its details. Counters are graphed as rates."));
+                    ui.label(dim("Add a value here, or point at a result on the Query tab and press Monitor."));
+                    ui.label(dim("Values are polled on the interval above and graphed. Counters are shown as rates."));
                     ui.add_space(10.0);
-                    if ui.add(theme::primary_button("Go to Query")).clicked() {
-                        self.tab = Tab::Query;
-                    }
+                    ui.horizontal(|ui| {
+                        ui.add_space((ui.available_width() - 210.0).max(0.0) / 2.0);
+                        if ui.add(theme::primary_button("Add a value")).clicked() {
+                            self.monitor.add_open = true;
+                            self.monitor.add_focus = true;
+                        }
+                        if ui.button("Go to Query").clicked() {
+                            self.tab = Tab::Query;
+                        }
+                    });
                 });
                 return;
             }
             let now = unix(SystemTime::now());
             let window = self.monitor.window_s as f64;
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                for i in 0..self.config.watches.len() {
-                    let watch = self.config.watches[i].clone();
-                    let host = self.config.host(watch.host_id).map(|h| h.label().to_string()).unwrap_or_else(|| "deleted host".into());
-                    let units =
-                        watch.oid.parse::<Oid>().ok().and_then(|o| self.view.object_for(&o).map(|n| n.units.clone())).unwrap_or_default();
-                    let empty = Series::default();
-                    let series = self.monitor.series.get(&watch.id).unwrap_or(&empty);
-                    let mode = series.mode.unwrap_or(WatchMode::Value);
-                    egui::Frame::new().fill(theme::PANEL).corner_radius(10).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(&watch.label).size(14.5).strong());
-                            ui.label(dim(&host));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("Remove").on_hover_text("Stop monitoring this value").clicked() {
-                                    remove = Some(watch.id);
-                                }
-                                let w = &mut self.config.watches[i];
-                                egui::ComboBox::from_id_salt(("watch_mode", watch.id)).width(120.0).selected_text(w.mode.label()).show_ui(
-                                    ui,
-                                    |ui| {
-                                        for m in WatchMode::ALL {
-                                            changed |= ui.selectable_value(&mut w.mode, m, m.label()).changed();
-                                        }
-                                    },
-                                );
+                // Two graphs side by side when the window has the room.
+                let count = self.config.watches.len();
+                let columns = if ui.available_width() >= 1100.0 && count > 1 { 2 } else { 1 };
+                let width = (ui.available_width() - 8.0 * (columns - 1) as f32) / columns as f32;
+                for first in (0..count).step_by(columns) {
+                    ui.horizontal_top(|ui| {
+                        for i in first..(first + columns).min(count) {
+                            ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+                                self.watch_card(ui, i, width, now, window, &mut remove, &mut changed);
                             });
-                        });
-                        let finite: Vec<f64> = series.points.iter().map(|p| p.1).filter(|v| v.is_finite()).collect();
-                        ui.horizontal(|ui| {
-                            let latest = series.points.back().map(|p| p.1).filter(|v| v.is_finite());
-                            let shown = match (mode, latest) {
-                                (WatchMode::Value, _) if !series.text.is_empty() => series.text.clone(),
-                                (_, Some(v)) => human(v, mode, &units),
-                                _ if series.error.is_some() => "No reading".into(),
-                                _ if series.last.is_some() => "Waiting for a second reading…".into(),
-                                _ if self.monitor.running => "Waiting for the first reading…".into(),
-                                _ => "Paused".into(),
-                            };
-                            let color = if series.error.is_some() { theme::DIM } else { theme::GREEN };
-                            ui.label(RichText::new(shown).size(19.0).monospace().color(color));
-                            if let Some(e) = &series.error {
-                                ui.label(RichText::new(e).color(theme::RED));
-                            }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if finite.len() > 1 {
-                                    let (min, max) = finite.iter().fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
-                                    let avg = finite.iter().sum::<f64>() / finite.len() as f64;
-                                    ui.label(
-                                        dim(format!(
-                                            "min {}   avg {}   max {}",
-                                            human(min, mode, &units),
-                                            human(avg, mode, &units),
-                                            human(max, mode, &units)
-                                        ))
-                                        .small(),
-                                    );
-                                }
-                            });
-                        });
-                        if !finite.is_empty() {
-                            chart(ui, &series.points, now, window, mode, &units);
                         }
                     });
                     ui.add_space(8.0);
                 }
             });
         });
-        if let Some(id) = remove {
-            self.config.watches.retain(|w| w.id != id);
-            self.monitor.series.remove(&id);
+        if let Some(id) = remove
+            && let Some(at) = self.config.watches.iter().position(|w| w.id == id)
+        {
+            let watch = self.config.watches.remove(at);
+            let series = self.monitor.series.remove(&id).unwrap_or_default();
+            self.monitor.undo = Some((Undo::Removed(at, watch, series), Instant::now()));
             changed = true;
         }
         self.config_dirty |= changed;
@@ -378,11 +577,79 @@ impl App {
             ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
     }
+
+    /// One watched value: its name, latest reading and graph.
+    #[allow(clippy::too_many_arguments)]
+    fn watch_card(&mut self, ui: &mut egui::Ui, i: usize, width: f32, now: f64, window: f64, remove: &mut Option<Id>, changed: &mut bool) {
+        let watch = self.config.watches[i].clone();
+        let host = self.config.host(watch.host_id).map(|h| h.label().to_string()).unwrap_or_else(|| "deleted host".into());
+        let units = watch.oid.parse::<Oid>().ok().and_then(|o| self.view.object_for(&o).map(|n| n.units.clone())).unwrap_or_default();
+        let empty = Series::default();
+        let series = self.monitor.series.get(&watch.id).unwrap_or(&empty);
+        let mode = series.mode.unwrap_or(WatchMode::Value);
+        egui::Frame::new().fill(theme::PANEL).corner_radius(10).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+            ui.set_width(width - 28.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.small_button("Remove").on_hover_text("Stop monitoring this value. Can be undone for a few seconds.").clicked() {
+                        *remove = Some(watch.id);
+                    }
+                    let w = &mut self.config.watches[i];
+                    egui::ComboBox::from_id_salt(("watch_mode", watch.id)).width(120.0).selected_text(w.mode.label()).show_ui(ui, |ui| {
+                        for m in WatchMode::ALL {
+                            *changed |= ui.selectable_value(&mut w.mode, m, m.label()).changed();
+                        }
+                    });
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.label(RichText::new(&watch.label).size(14.5).strong());
+                        ui.add(egui::Label::new(dim(&host)).truncate());
+                    });
+                });
+            });
+            let finite: Vec<f64> = series.points.iter().map(|p| p.1).filter(|v| v.is_finite()).collect();
+            ui.horizontal(|ui| {
+                let latest = series.points.back().map(|p| p.1).filter(|v| v.is_finite());
+                let shown = match (mode, latest) {
+                    (WatchMode::Value, _) if !series.text.is_empty() => series.text.clone(),
+                    (_, Some(v)) => human(v, mode, &units),
+                    _ if series.error.is_some() => "No reading".into(),
+                    _ if series.last.is_some() => "Waiting for a second reading…".into(),
+                    _ if self.monitor.running => "Waiting for the first reading…".into(),
+                    _ => "Paused".into(),
+                };
+                // Green is for a reading; a state such as Paused is not one.
+                let reading = latest.is_some() || (mode == WatchMode::Value && !series.text.is_empty());
+                let color = if reading && series.error.is_none() { theme::GREEN } else { theme::DIM };
+                ui.label(RichText::new(shown).size(19.0).monospace().color(color));
+                if let Some(e) = &series.error {
+                    ui.add(egui::Label::new(RichText::new(e).color(theme::RED)).truncate()).on_hover_text(e);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if finite.len() > 1 {
+                        let (min, max) = finite.iter().fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+                        let avg = finite.iter().sum::<f64>() / finite.len() as f64;
+                        ui.label(
+                            dim(format!(
+                                "min {}   avg {}   max {}",
+                                human(min, mode, &units),
+                                human(avg, mode, &units),
+                                human(max, mode, &units)
+                            ))
+                            .small(),
+                        );
+                    }
+                });
+            });
+            if !finite.is_empty() {
+                chart(ui, &series.points, now, window, mode, &units);
+            }
+        });
+    }
 }
 
 /// A hand-painted line chart of one series.
 fn chart(ui: &mut egui::Ui, points: &VecDeque<(f64, f64)>, now: f64, window: f64, mode: WatchMode, units: &str) {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 120.0), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 100.0), Sense::hover());
     let painter = ui.painter_at(rect);
     let plot = egui::Rect::from_min_max(pos2(rect.left() + 74.0, rect.top() + 6.0), pos2(rect.right() - 8.0, rect.bottom() - 18.0));
     let first = points.front().map(|p| p.0).unwrap_or(now);

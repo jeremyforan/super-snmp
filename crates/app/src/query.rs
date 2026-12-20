@@ -10,7 +10,7 @@ use egui_extras::{Column, TableBuilder};
 use super_snmp_core::mib::view::SetType;
 use super_snmp_core::mib::{NodeId, NodeKind};
 use super_snmp_core::search::MatchedOn;
-use super_snmp_core::{Oid, VarBind, export, table};
+use super_snmp_core::{Oid, VarBind, export, poll, table};
 
 use crate::catalog_essentials;
 use crate::theme::{self, dim, section};
@@ -31,16 +31,21 @@ impl App {
     pub fn query_tab(&mut self, ui: &mut egui::Ui) {
         // What the pointer was over during the last frame is previewed in this one.
         self.hover_oid = self.hover_next.take();
-        egui::Panel::left("browser")
-            .default_size(330.0)
-            .size_range(240.0..=560.0)
-            .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::same(10)))
-            .show(ui, |ui| self.browser(ui));
-        egui::Panel::right("details")
-            .default_size(310.0)
-            .size_range(220.0..=520.0)
-            .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::same(14)))
-            .show(ui, |ui| self.details(ui));
+        if self.browser_open {
+            egui::Panel::left("browser")
+                .default_size(330.0)
+                .size_range(240.0..=560.0)
+                .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::same(10)))
+                .show(ui, |ui| self.browser(ui));
+        }
+        // The details take room from the results, so they appear only with a selection.
+        if self.selected.is_some() && !self.details_dismissed {
+            egui::Panel::right("details")
+                .default_size(310.0)
+                .size_range(220.0..=520.0)
+                .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::same(14)))
+                .show(ui, |ui| self.details(ui));
+        }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::same(12))).show(ui, |ui| {
             self.request_bar(ui);
             ui.add_space(6.0);
@@ -73,6 +78,7 @@ impl App {
     /// Shows the tree with `oid` opened, selected and scrolled to the top.
     pub fn jump_to(&mut self, oid: Oid) {
         self.tab = Tab::Query;
+        self.browser_open = true;
         self.search.clear();
         self.search_hits = None;
         self.reveal(&oid);
@@ -98,6 +104,7 @@ impl App {
         }
         self.selected = Some(oid);
         self.selected_row = None;
+        self.details_dismissed = false;
     }
 
     /// Expands every ancestor so the object is visible in the tree.
@@ -117,8 +124,7 @@ impl App {
     }
 
     fn browser(&mut self, ui: &mut egui::Ui) {
-        let hint =
-            if cfg!(target_os = "macos") { "Search names, OIDs, descriptions   ⌘K" } else { "Search names, OIDs, descriptions   Ctrl+K" };
+        let hint = format!("Search names, OIDs, descriptions   {}", theme::shortcut("K"));
         let edit = ui.add(
             egui::TextEdit::singleline(&mut self.search).hint_text(hint).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(8, 6)),
         );
@@ -133,7 +139,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.label(dim("Go to").small());
-            let key = if cfg!(target_os = "macos") { "⌘E" } else { "Ctrl+E" };
+            let key = theme::shortcut("E");
             if ui.small_button("enterprises").on_hover_text(format!("Vendor MIBs, {ENTERPRISES}   {key}")).clicked() {
                 jump = Some(ENTERPRISES);
             }
@@ -141,7 +147,7 @@ impl App {
                 jump = Some("1.3.6.1.2.1");
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.menu_button(dim("Options").small(), |ui| {
+                ui.menu_button(dim("View").small(), |ui| {
                     let prefs = &mut self.config.ui;
                     let mut changed = ui.checkbox(&mut prefs.copy_oid_on_click, "Copy an object's OID when it is clicked").changed();
                     if ui.checkbox(&mut prefs.show_all_roots, "Show the ccitt (0) and joint-iso-ccitt (2) branches").changed() {
@@ -149,7 +155,24 @@ impl App {
                         self.tree_dirty = true;
                     }
                     self.config_dirty |= changed;
-                });
+                    ui.separator();
+                    ui.label(dim("What the dots mean").small());
+                    for (kind, meaning) in [
+                        (NodeKind::Scalar, "A single value"),
+                        (NodeKind::Table, "A table"),
+                        (NodeKind::Column, "A table row or column"),
+                        (NodeKind::Notification, "A trap or inform"),
+                        (NodeKind::Node, "A branch that groups objects"),
+                    ] {
+                        ui.horizontal(|ui| {
+                            let (rect, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                            ui.painter().circle_filled(rect.center(), 3.5, theme::kind_color(kind));
+                            ui.label(meaning);
+                        });
+                    }
+                })
+                .response
+                .on_hover_text("Tree settings and what the coloured dots mean");
             });
         });
         if let Some(oid) = jump {
@@ -364,11 +387,19 @@ impl App {
 
     fn request_bar(&mut self, ui: &mut egui::Ui) {
         let mut go = false;
+        // The six operations sit in the row when there is room for them, and fold into a list when not.
+        let width = ui.available_width();
+        let (wide, roomy) = (width >= 1000.0, width >= 1180.0);
         ui.horizontal(|ui| {
+            let tip = format!("{} the MIB tree and search   {}", if self.browser_open { "Hide" } else { "Show" }, theme::shortcut("B"));
+            if theme::sidebar_button(ui, self.browser_open).on_hover_text(tip).clicked() {
+                self.browser_open = !self.browser_open;
+            }
             let current = self.host.and_then(|h| self.config.host(h)).map(|h| h.label().to_string());
-            egui::ComboBox::from_id_salt("host").width(210.0).selected_text(current.unwrap_or_else(|| "Select a host".into())).show_ui(
-                ui,
-                |ui| {
+            egui::ComboBox::from_id_salt("host")
+                .width(if wide { 180.0 } else { 150.0 })
+                .selected_text(current.unwrap_or_else(|| "Select a host".into()))
+                .show_ui(ui, |ui| {
                     if self.config.hosts.is_empty() {
                         ui.label(dim("No hosts yet"));
                     }
@@ -382,8 +413,7 @@ impl App {
                     if ui.button("Manage hosts…").clicked() {
                         self.tab = Tab::Hosts;
                     }
-                },
-            );
+                });
             if let Some(host) = self.host.filter(|h| self.config.host(*h).is_some()) {
                 if ui.button("Ping").on_hover_text("Check that this host answers an ICMP ping and an SNMP request").clicked() {
                     self.ping_host(host);
@@ -391,27 +421,55 @@ impl App {
                 if let Some((color, summary, detail)) = self.ping_summary(host) {
                     if detail.is_empty() {
                         ui.spinner();
-                    } else {
+                    } else if roomy {
                         ui.label(RichText::new("●").color(color).small());
+                        ui.label(dim(summary).small()).on_hover_text(detail);
+                    } else {
+                        ui.label(RichText::new("●").color(color).small()).on_hover_text(format!("{summary}\n{detail}"));
                     }
-                    ui.label(dim(summary).small()).on_hover_text(detail);
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.running.is_some() {
-                    if ui.add_sized([84.0, 30.0], egui::Button::new("Stop")).clicked()
+                    if ui.add_sized([72.0, 30.0], egui::Button::new("Stop")).clicked()
                         && let Some(r) = &self.running
                     {
                         r.cancel.store(true, Ordering::Relaxed);
                     }
-                } else if ui.add_sized([84.0, 30.0], theme::primary_button(self.op.label())).clicked() {
+                } else if ui
+                    .add_sized([72.0, 30.0], theme::primary_button("Run"))
+                    .on_hover_text(format!("Send the request   Enter or {}", theme::shortcut("R")))
+                    .clicked()
+                {
                     go = true;
+                }
+                if wide {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for op in Op::ALL.into_iter().rev() {
+                        let on = self.op == op;
+                        let text = RichText::new(op.label()).color(if on { egui::Color32::WHITE } else { theme::DIM });
+                        if ui.add(egui::Button::new(text).fill(if on { theme::ACCENT_DARK } else { theme::PANEL })).clicked() {
+                            self.op = op;
+                        }
+                    }
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                } else {
+                    egui::ComboBox::from_id_salt("op").width(84.0).selected_text(self.op.label()).show_ui(ui, |ui| {
+                        for op in Op::ALL {
+                            ui.selectable_value(&mut self.op, op, op.label());
+                        }
+                    });
                 }
                 let edit = ui.add_sized(
                     [ui.available_width(), 30.0],
                     egui::TextEdit::singleline(&mut self.oid_input)
-                        .hint_text("Object name or OID, e.g. sysDescr.0 or 1.3.6.1.2.1.1")
+                        .hint_text(if ui.available_width() > 330.0 {
+                            "Object name or OID, e.g. sysDescr.0 or 1.3.6.1.2.1.1"
+                        } else {
+                            "Object name or OID"
+                        })
                         .font(egui::TextStyle::Monospace)
+                        .background_color(theme::PANEL)
                         .margin(egui::Margin::symmetric(8, 7)),
                 );
                 if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -419,36 +477,36 @@ impl App {
                 }
             });
         });
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            for op in Op::ALL {
-                let on = self.op == op;
-                let text = RichText::new(op.label()).color(if on { egui::Color32::WHITE } else { theme::DIM });
-                if ui.add(egui::Button::new(text).fill(if on { theme::ACCENT_DARK } else { theme::PANEL })).clicked() {
-                    self.op = op;
-                }
-            }
-            ui.add_space(10.0);
-            match self.op {
-                Op::GetBulk | Op::Walk | Op::Table => {
-                    ui.label(dim("Max repetitions"));
+        // A second row only for the operations that need something more.
+        match self.op {
+            Op::GetBulk => {
+                ui.horizontal(|ui| {
+                    ui.label(dim("Rows per request"));
                     ui.add(egui::DragValue::new(&mut self.max_repetitions).range(1..=200))
-                        .on_hover_text("Rows requested per GETBULK. Ignored for SNMPv1, which walks with GETNEXT.");
-                }
-                Op::Set => {
+                        .on_hover_text("Max repetitions: how many rows one GETBULK asks for. Walk and Table use the value from Options.");
+                });
+            }
+            Op::Set => {
+                ui.horizontal(|ui| {
+                    ui.label(dim("Set to"));
                     egui::ComboBox::from_id_salt("set_type").selected_text(self.set_type.label()).show_ui(ui, |ui| {
                         for t in SetType::ALL {
                             ui.selectable_value(&mut self.set_type, t, t.label());
                         }
                     });
-                    let edit = ui.add(egui::TextEdit::singleline(&mut self.set_value).hint_text("New value").desired_width(f32::INFINITY));
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut self.set_value)
+                            .hint_text("New value")
+                            .background_color(theme::PANEL)
+                            .desired_width(f32::INFINITY),
+                    );
                     if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         go = true;
                     }
-                }
-                _ => {}
+                });
             }
-        });
+            _ => {}
+        }
         if go && self.running.is_none() {
             self.run();
         }
@@ -620,9 +678,16 @@ impl App {
                 ui.add_space(4.0);
                 ui.label(dim("A host needs an address, and a device type that says how to connect."));
                 ui.add_space(10.0);
-                if ui.add(theme::primary_button("Set up a host")).clicked() {
-                    self.tab = Tab::Hosts;
-                }
+                ui.horizontal(|ui| {
+                    ui.add_space((ui.available_width() - 346.0).max(0.0) / 2.0);
+                    if ui.add(theme::primary_button("Set up a host")).clicked() {
+                        self.tab = Tab::Hosts;
+                    }
+                    if ui.button("Find devices on my network").on_hover_text("Scan for devices that answer SNMP and add them").clicked() {
+                        self.tab = Tab::Hosts;
+                        self.hosts_ui.sel = Some(crate::hosts::Sel::Discover);
+                    }
+                });
             } else if self.library_loaded && self.installed.is_empty() {
                 ui.label(RichText::new("No MIBs installed yet").size(18.0).strong());
                 ui.add_space(4.0);
@@ -641,7 +706,7 @@ impl App {
             } else {
                 ui.label(RichText::new("Ready").size(18.0).strong());
                 ui.add_space(4.0);
-                ui.label(dim("Pick an object on the left or type an OID, choose an operation, and press Enter."));
+                ui.label(dim("Pick an object in the tree or type an OID, choose an operation, and press Enter."));
                 ui.label(dim("Double-click an object to run its natural operation: Get for scalars, Table for tables."));
             }
         });
@@ -659,18 +724,26 @@ impl App {
             return;
         }
         let mut action: Option<RowAction> = None;
-        let (results, selected) = (&self.results, self.selected_row);
+        let (results, selected, hovered) = (&self.results, self.selected_row, self.hover_row);
+        let mut hover_now: Option<usize> = None;
         let header = |ui: &mut egui::Ui, text: &str| {
             section(ui, text);
         };
+        // Names take what they need and no more, so the values get the rest.
+        let longest = results.iter().take(400).map(|r| r.name.len()).max().unwrap_or(0);
+        let name_width = (longest as f32 * 7.4 + 20.0).clamp(120.0, 340.0);
+        // Column widths are remembered per id; a new width for the list starts them afresh, or the
+        // value column would keep its size when the details panel opens and push Type out of view.
+        let salt = ("results", self.next_run, ui.available_width().round() as i32);
         TableBuilder::new(ui)
+            .id_salt(salt)
             .striped(true)
             .resizable(true)
             .sense(Sense::click())
             .cell_layout(Layout::left_to_right(Align::Center))
-            .column(Column::initial(280.0).at_least(90.0).clip(true))
+            .column(Column::initial(name_width).at_least(90.0).clip(true))
             .column(Column::remainder().at_least(140.0).clip(true))
-            .column(Column::initial(96.0).at_least(60.0).clip(true))
+            .column(Column::initial(92.0).at_least(60.0).clip(true))
             .header(24.0, |mut h| {
                 h.col(|ui| header(ui, "Object"));
                 h.col(|ui| header(ui, "Value"));
@@ -690,9 +763,19 @@ impl App {
                         ui.add(egui::Label::new(RichText::new(shown).monospace().color(color)).truncate().selectable(false));
                     });
                     row.col(|ui| {
-                        ui.add(egui::Label::new(dim(r.vb.value.type_name())).truncate().selectable(false));
+                        // The row under the pointer offers the action that is otherwise a right-click away.
+                        if hovered == Some(i) && poll::numeric(&r.vb.value).is_some() {
+                            if ui.small_button("Monitor").on_hover_text("Poll this value and graph it on the Monitor tab").clicked() {
+                                action = Some(RowAction::Monitor(r.vb.oid.clone()));
+                            }
+                        } else {
+                            ui.add(egui::Label::new(dim(r.vb.value.type_name())).truncate().selectable(false));
+                        }
                     });
                     let resp = row.response();
+                    if resp.contains_pointer() {
+                        hover_now = Some(i);
+                    }
                     if resp.clicked() {
                         action = Some(RowAction::Select(i));
                     }
@@ -730,12 +813,17 @@ impl App {
                     });
                 });
             });
+        if hover_now != self.hover_row {
+            self.hover_row = hover_now;
+            ui.ctx().request_repaint();
+        }
         match action {
             Some(RowAction::Select(i)) => {
                 let oid = self.results[i].vb.oid.clone();
                 self.copy_clicked(ui.ctx(), &oid);
                 self.selected_row = Some(i);
                 self.selected = Some(oid);
+                self.details_dismissed = false;
             }
             Some(RowAction::Copy(text)) => ui.ctx().copy_text(text),
             Some(RowAction::Monitor(oid)) => self.add_watch(oid),
@@ -747,6 +835,7 @@ impl App {
                     // Let the user type the value before anything is sent.
                     self.set_value.clear();
                     self.selected = Some(oid);
+                    self.details_dismissed = false;
                 } else {
                     self.run();
                 }
@@ -763,13 +852,27 @@ impl App {
         let mut monitor: Option<Oid> = None;
         let mut hover: Option<Oid> = None;
         let mut select: Option<(Oid, bool)> = None;
+        // Each column starts as wide as its content, so more of them fit on screen.
+        let fit = |chars: usize| (chars as f32 * 7.7 + 18.0).clamp(46.0, 260.0);
+        let sample = data.rows.len().min(300);
+        let index_width = fit(data.rows[..sample].iter().map(|r| r.index.len()).max().unwrap_or(0).max(5));
+        let widths: Vec<f32> = data
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(j, c)| fit(cells[..sample].iter().map(|row| row.get(j).map_or(0, String::len)).max().unwrap_or(0).max(c.name.len())))
+            .collect();
         egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
-            TableBuilder::new(ui)
+            let mut builder = TableBuilder::new(ui)
+                .id_salt(("table", self.next_run))
                 .striped(true)
                 .resizable(true)
                 .cell_layout(Layout::left_to_right(Align::Center))
-                .column(Column::initial(90.0).at_least(40.0).clip(true))
-                .columns(Column::initial(150.0).at_least(50.0).clip(true), data.columns.len())
+                .column(Column::initial(index_width).at_least(40.0).clip(true));
+            for w in &widths {
+                builder = builder.column(Column::initial(*w).at_least(40.0).clip(true));
+            }
+            builder
                 .header(24.0, |mut h| {
                     h.col(|ui| section(ui, "Index"));
                     for c in &data.columns {
@@ -863,6 +966,7 @@ impl App {
             }
             self.selected_row = None;
             self.selected = Some(oid);
+            self.details_dismissed = false;
         }
     }
 
@@ -876,7 +980,14 @@ impl App {
         };
         let view = self.view.clone();
         let Some((id, suffix)) = view.closest(&oid) else {
-            section(ui, "OID");
+            ui.horizontal(|ui| {
+                section(ui, "OID");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::close_button(ui).on_hover_text("Hide the details").clicked() {
+                        self.details_dismissed = true;
+                    }
+                });
+            });
             ui.label(RichText::new(oid.to_string()).monospace());
             ui.add_space(6.0);
             ui.label(dim("No loaded MIB describes this OID."));
@@ -891,8 +1002,16 @@ impl App {
         let mut run: Option<Op> = None;
         let mut monitor = false;
         let mut copy_shown = false;
+        let mut close = false;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.label(RichText::new(&node.name).size(18.0).strong());
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    close = theme::close_button(ui).on_hover_text("Hide the details").clicked();
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(&node.name).size(18.0).strong()).truncate()).on_hover_text(&node.name);
+                    });
+                });
+            });
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let chip = |ui: &mut egui::Ui, text: &str, color: egui::Color32| {
@@ -998,6 +1117,9 @@ impl App {
                 ui.add(egui::Label::new(&node.description).wrap());
             }
         });
+        if close {
+            self.details_dismissed = true;
+        }
         if copy_shown {
             self.copy_oid(ui.ctx(), &oid);
         }

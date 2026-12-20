@@ -37,7 +37,9 @@ impl App {
             .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::same(14)))
             .show(ui, |ui| self.installed_panel(ui));
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::same(18))).show(ui, |ui| {
-            self.catalog_panel(ui);
+            // Capped, so each Install button stays within reach of the name it belongs to on a wide window.
+            let size = vec2(ui.available_width().min(820.0), ui.available_height());
+            ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| self.catalog_panel(ui));
         });
     }
 
@@ -56,6 +58,7 @@ impl App {
                 .hint_text("Try \"Cisco 3850\", \"juniper\", \"unifi\", \"IF-MIB\" or 1.3.6.1.4.1.9.1.2683")
                 .desired_width(f32::INFINITY)
                 .font(FontId::proportional(15.0))
+                .background_color(theme::PANEL)
                 .margin(egui::Margin::symmetric(12, 9)),
         );
         if edit.changed() {
@@ -218,6 +221,15 @@ impl App {
                 }
                 ui.label(dim("Untick a MIB to keep it installed but leave its objects out of the tree and search.").small());
                 ui.label(dim(format!("Added MIBs are stored in {}", self.paths.mib_dir.display())).small());
+                let scope = if self.view_active.is_empty() { "every MIB that is on" } else { "the selected host's device type" };
+                ui.label(
+                    dim(format!(
+                        "The Query tab has {} modules and {} objects loaded, for {scope}.",
+                        group_digits(self.view.modules.len()),
+                        group_digits(self.index.len())
+                    ))
+                    .small(),
+                );
             });
         ui.spacing_mut().item_spacing.y = 2.0;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 26.0, rows.len(), |ui, range| {

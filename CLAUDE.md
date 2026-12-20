@@ -92,6 +92,8 @@ Long lists (tree, search hits, results, catalog) are virtualised with `show_rows
 
 Native dialogs (`rfd`) must be opened from a worker thread, never inside a frame: on macOS the modal loop re-enters winit and aborts the process.
 
+Detail panels (Query, Traps) are shown only while something is selected, so the lists beside them change width. `TableBuilder` remembers column widths per id, so those tables salt their id with the available width; without it the last column is pushed out of view when a panel opens.
+
 `theme.rs` defines the palette. Do not fall back to default egui visuals.
 
 ### egui version

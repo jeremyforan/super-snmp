@@ -582,7 +582,7 @@ dependencies = [
 
 [[package]]
 name = "catalog-gen"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
 ]
@@ -3477,7 +3477,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "super-snmp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "eframe",
@@ -3489,7 +3489,7 @@ dependencies = [
 
 [[package]]
 name = "super-snmp-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aes",
  "des",

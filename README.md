@@ -60,6 +60,8 @@ Type "Cisco 3850" and the catalog lists the MIBs that apply. One click installs 
 - **SNMP v1, v2c and v3**: Get, Get Next, Get Bulk, Walk and Set.
 - **Table view** that turns a table walk into a grid, with column descriptions on hover.
 - **SNMPv3 security**: MD5 and SHA-1 through SHA-512 for authentication; DES and AES-128/192/256 for privacy.
+- **Room for the data.** The MIB tree collapses, object details appear only when you select something, and table columns size to their content.
+- **Keyboard**: Ctrl/⌘+K search, Ctrl/⌘+R run, Ctrl/⌘+B show or hide the tree, Ctrl/⌘+1–6 switch tabs.
 - **Click an OID to copy it.** Copy a row or the whole result, or **export it as CSV** for a spreadsheet.
 
 ### Monitor
